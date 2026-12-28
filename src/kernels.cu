@@ -44,7 +44,7 @@ DI int dp2l(u32 v,u32 w,int acc){ return acc+(int)(short)v*(int)(signed char)w+(
 DI int dp2h(u32 v,u32 w,int acc){ return dp2l(v,w>>16,acc); }
 DI u32 sq4(u32 a,u32 b,u32 acc){ const u32 d=__vabsdiffu4(a,b),x=d&255,y=d>>8&255,z=d>>16&255,w=d>>24; return acc+x*x+y*y+z*z+w*w; }
 #endif
-// Sub-pixel planes of reference frames are stored in tiles of 8x4 pixels, 32 bytes, the least the GPU fetches from memory; an 8x8 block touches about half as many of them as rows would. The four rows of a tile are of one parity (even rows in the first half of a plane), because larger blocks only look at every other row.
+// Sub-pixel planes of reference frames are stored in tiles of 8x4 pixels, 32 bytes, the least the GPU fetches from memory; an 8x8 block touches about half as many of them as rows would. The four rows of a tile are of one parity (even rows in the first half of a plane), because the search only looks at every other row.
 #define TILEF 1
 DI size_t tof(int SY,size_t PZ,int xt,int y){ return TILEF?(size_t)(y&1)*(PZ/2)+(size_t)(y>>3)*(SY*4)+xt*32+(y>>1&3)*8:(size_t)(y>>2)*(SY*4)+xt*32+(y&3)*8; } // byte offset of the 8 pixels from column 8*xt on; x and y count from the padded corner
 struct TP{ const u8*b; int x,y; }; // plane and position of a block
@@ -205,7 +205,7 @@ DI int med3(int a,int b,int c){ return max(min(a,b),min(max(a,b),c)); }
 DI bool qpair(MV v,MV&a,MV&b){ const int x=(v.x&7)>>1,y=(v.y&7)>>1; a=b=v; if(!((x|y)&1)) return false; if(x&y&1){ a=mk(v.x+(2-x)*2,v.y+(y==1?-2:2)); b=mk(v.x+(x==1?-2:2),v.y+(2-y)*2); } else if(x&1){ a.x-=2; b.x+=2; } else { a.y-=2; b.y+=2; } return true; }
 DI u32 avg4(u32 a,u32 b){ return (a|b)-(((a^b)>>1)&0x7f7f7f7f); }
 // Launch bounds here and below: groups that should fit on a multiprocessor at once. The compiler then uses fewer registers; steps that wait for memory gain 4 to 18 %, measured one by one.
-// Candidate merge + subpel refinement of all blocks of size 8<<s in a superblock. One reference after the other: groups that run at the same time then read the same part of memory. The size is fixed at compile time: each kernel is a third shorter than one for all sizes, and nothing is divided by a variable. Q: for the noise filter.
+// Candidate merge + subpel refinement of all blocks of size 8<<s in a superblock. One reference after the other: groups that run at the same time then read the same part of memory. The size is fixed at compile time: each kernel is a third shorter than one for all sizes, and nothing is divided by a variable. Every SAD looks at the even rows only. Q: for the noise filter.
 template<int s,bool Q> DI void refine(FP&P,int pass,int gated){
     const int ln=3-s,n=1<<ln,lb=2*ln,nb=1<<lb; int sb=blockIdx.x,r=blockIdx.y,t=threadIdx.x,T=blockDim.x;
     int SX=(sb%P.sbW)*8,SYy=(sb/P.sbW)*8; MV*in=(pass&1)?P.mvB[r]:P.mvA[r],*out=(pass&1)?P.mvA[r]:P.mvB[r];
@@ -231,21 +231,19 @@ template<int s,bool Q> DI void refine(FP&P,int pass,int gated){
             SYNC; if(t<nb){ int u=0; for(u32 m=dm[t];m;m&=m-1){ int c=__ffs(m)-1; if(u!=c) cv[u*nb+t]=cv[c*nb+t]; u++; } for(int c=u;c<nc;c++) cv[c*nb+t]=mk(-32768,0); atomicMax(&nu[0],u); } SYNC; nc=nu[0]; SYNC; }
         if(bt==1&&!mine) ; else if(bt==1){ // the half-pel ring: left/right neighbours are one pixel apart in the same plane, up/down one row, so each thread reads once for two candidates
             const MV m=cur[bi]; const int vx=q4==3?m.x:m.x-4,vy=q4==1?m.y:q4==2?m.y+4:m.y-4; static const u8 ca[4]={0,3,5,1},cb[4]={2,4,7,6}; u32 a=0,b=0;
-            const TP q=(Q?tposq:tpos)(P,r,mk(vx,vy),(SX+cx)*8,(SYy+cy)*8); const int h=(q.x&3)*8,step=s?2:1; auto row=[&](int y,u32&x0,u32&x1,u32&x2){ uint2 u,v; tld(P,q,y,u,v); tw3(q.x,u,v,x0,x1,x2); };
+            const TP q=(Q?tposq:tpos)(P,r,mk(vx,vy),(SX+cx)*8,(SYy+cy)*8); const int h=(q.x&3)*8; auto row=[&](int y,u32&x0,u32&x1,u32&x2){ uint2 u,v; tld(P,q,y,u,v); tw3(q.x,u,v,x0,x1,x2); };
             if(q4<3){
                 #pragma unroll
-                for(int i=0;i<8;i+=2){ u32 x0,x1,x2; row(i,x0,x1,x2); a+=__vsadu4(src[2*i],__funnelshift_r(x0,x1,h))+__vsadu4(src[2*i+1],__funnelshift_r(x1,x2,h)); b+=__vsadu4(src[2*i],__funnelshift_rc(x0,x1,h+8))+__vsadu4(src[2*i+1],__funnelshift_rc(x1,x2,h+8));
-                    if(!s){ row(i+1,x0,x1,x2); a+=__vsadu4(src[2*i+2],__funnelshift_r(x0,x1,h))+__vsadu4(src[2*i+3],__funnelshift_r(x1,x2,h)); b+=__vsadu4(src[2*i+2],__funnelshift_rc(x0,x1,h+8))+__vsadu4(src[2*i+3],__funnelshift_rc(x1,x2,h+8)); } } }
+                for(int i=0;i<8;i+=2){ u32 x0,x1,x2; row(i,x0,x1,x2); a+=__vsadu4(src[2*i],__funnelshift_r(x0,x1,h))+__vsadu4(src[2*i+1],__funnelshift_r(x1,x2,h)); b+=__vsadu4(src[2*i],__funnelshift_rc(x0,x1,h+8))+__vsadu4(src[2*i+1],__funnelshift_rc(x1,x2,h+8)); } }
             else {
                 #pragma unroll
-                for(int i=0;i<=8;i++){ if(s&&i==8) continue; u32 x0,x1,x2; row(i,x0,x1,x2); const u32 u=__funnelshift_r(x0,x1,h),v=__funnelshift_r(x1,x2,h); if(i<8&&!(i&(step-1))) a+=__vsadu4(src[2*(i&7)],u)+__vsadu4(src[2*(i&7)+1],v); if(i&&!((i-1)&(step-1))) b+=__vsadu4(src[2*(i-1)],u)+__vsadu4(src[2*(i-1)+1],v); } }
-            if(s){ a*=2; b*=2; } sc8[ca[q4]][cy*8+cx]=a; sc8[cb[q4]][cy*8+cx]=b; }
+                for(int i=0;i<8;i++){ u32 x0,x1,x2; row(i,x0,x1,x2); const u32 u=__funnelshift_r(x0,x1,h),v=__funnelshift_r(x1,x2,h); if(!(i&1)) a+=__vsadu4(src[2*i],u)+__vsadu4(src[2*i+1],v); else b+=__vsadu4(src[2*(i-1)],u)+__vsadu4(src[2*(i-1)+1],v); } }
+            a*=2; b*=2; sc8[ca[q4]][cy*8+cx]=a; sc8[cb[q4]][cy*8+cx]=b; }
         else for(int c=q4;c<nc;c+=4){ MV v=cv[c*nb+bi]; u32 a=1<<20; if(v.x!=-32768){ a=0; MV va=v,vb=v; const bool two=Q&&qpair(v,va,vb); const TP qa=(Q?tposq:tpos)(P,r,va,(SX+cx)*8,(SYy+cy)*8),qb=Q?tposq(P,r,vb,(SX+cx)*8,(SYy+cy)*8):qa;
+                uint2 x[4],w[4],y[4],z[4]; trl4(P,trb(P,qa,0),x,w); if(two) trl4(P,trb(P,qb,0),y,z);
                 #pragma unroll
-                for(int f=0;f<(s?1:2);f++){ uint2 x[4],w[4],y[4],z[4]; trl4(P,trb(P,qa,f),x,w); if(two) trl4(P,trb(P,qb,f),y,z); // rows of one parity; larger blocks look at the even ones only
-                    #pragma unroll
-                    for(int i=0;i<4;i++){ u32 k0,k1; tal(qa.x,x[i],w[i],k0,k1); if(two){ u32 l0,l1; tal(qb.x,y[i],z[i],l0,l1); k0=avg4(k0,l0); k1=avg4(k1,l1); } a+=__vsadu4(src[4*i+2*f],k0)+__vsadu4(src[4*i+2*f+1],k1); } }
-                if(s) a*=2; } sc8[c][cy*8+cx]=a; }
+                for(int i=0;i<4;i++){ u32 k0,k1; tal(qa.x,x[i],w[i],k0,k1); if(two){ u32 l0,l1; tal(qb.x,y[i],z[i],l0,l1); k0=avg4(k0,l0); k1=avg4(k1,l1); } a+=__vsadu4(src[4*i],k0)+__vsadu4(src[4*i+1],k1); }
+                a*=2; } sc8[c][cy*8+cx]=a; }
         SYNC;
         const int e=s>1?1<<s:0; if(e){ for(int i=t;i<nc*8*n;i+=T){ const int k=(i&(8*n-1)); u32*q=&sc8[(i>>(3+ln))][(k>>(3-s))*8+(k&(n-1))*e]; u32 a=q[0]+q[1]+q[2]+q[3]; if(s==3) a+=q[4]+q[5]+q[6]+q[7]; q[0]=a; } SYNC; }
         for(int i=t;i<nc*nb;i+=T){ int c=(i>>lb),b=(i&(nb-1)),bx=((b&(n-1)))<<s,by=((b>>ln))<<s; u32 a=0; const u32*q=&sc8[c][by*8+bx]; if(e) for(int v=0;v<e;v++) a+=q[v*8]; else if(s) a=q[0]+q[1]+q[8]+q[9]; else a=q[0]; MV v=cv[i],p=prd[b]; int d=(v.x!=p.x||v.y!=p.y)?3+mvlen((v.x-p.x)>>1)+mvlen((v.y-p.y)>>1):0; cst[i]=(int)a+(int)(P.lamSad*d); }
