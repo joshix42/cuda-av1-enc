@@ -778,7 +778,9 @@ DI int interp4(const PX*R,int st,int x,int y,int fx,int fy){ // 4-tap blocks: sa
         for(int i=0;i<4;i++) h+=F4[fx][i+2]*PXI(i);
         t+=F4[fy][j]*((h+4)>>3); }
     return (t+1024)>>11; }
-DI float total(float*p,int t,int T){ if(t<T/8){ float a=0; _Pragma("unroll 1") for(int i=0;i<8;i++) a+=p[t+i*(T/8)]; p[t]=a; } SYNC; float a=0; if(!t) _Pragma("unroll 1") for(int i=0;i<T/8;i++) a+=p[i]; return a; } // sum of one value per thread, valid in thread 0
+// Sum of one value per thread, valid in thread 0. Loads come first, then the adds: single steps would wait for shared memory each time. The order of the additions is part of the result.
+DI float total(float*p,int t,int T){ if(t<T/8){ const int s=T/8; const float a0=p[t],a1=p[t+s],a2=p[t+2*s],a3=p[t+3*s],a4=p[t+4*s],a5=p[t+5*s],a6=p[t+6*s],a7=p[t+7*s]; p[t]=0.f+a0+a1+a2+a3+a4+a5+a6+a7; } SYNC;
+    float a=0; if(!t) _Pragma("unroll 1") for(int i=0;i<T/8;i+=4){ const float b0=p[i],b1=p[i+1],b2=p[i+2],b3=p[i+3]; a+=b0; a+=b1; a+=b2; a+=b3; } return a; }
 // Same with the matrices copied to shared memory by loadTxm, stored by input so that neighbouring outputs lie on different banks.
 template<int N> DI float f1s(const float*p,int st,int a,int k,const float*m){ if(a==3) return p[k*st]; float s=0; p+=a==2?(N-1)*st:0; const int d=a==2?-st:st; if(a) m+=N*N;
     #pragma unroll
@@ -831,10 +833,12 @@ template<int W,int H,bool IN,bool PAIR> __device__ int codeTx( /* inter blocks: 
             o=(short)(co<0?-L:L); if(L) me=max(me,si+1); } else gv[k]=0; q[k]=o; }
     if(P.trunc&&(eob>1||(PAIR&&oE[0]>1))){ const bool mt=eob>1; SYNC; if(mt) _Pragma("unroll 1") for(int k=t;k<K2;k+=T) buf[iscanR<KW,KH>(k/KW,k%KW)]=gv[k];
         SYNC; const int ch=(eob+min(T,K2)-1)/min(T,K2),nt=mt?(eob+ch-1)/ch:0; float su=0; /* nt: threads that have a piece of the scan */ if(mt&&t<nt){ _Pragma("unroll 1") for(int i=t*ch;i<min(eob,(t+1)*ch);i++) su+=buf[i]; part[t]=su; }
-        SYNC; float pre=0,bv=-1e30f; int be=0; if(mt&&t<nt){ _Pragma("unroll 1") for(int i=0;i<t;i++) pre+=part[i]; _Pragma("unroll 1") for(int i=t*ch;i<min(eob,(t+1)*ch);i++){ pre+=buf[i]; float v=pre-lam*eobBits(R,X::ms,pt,i+1); if(v>bv){ bv=v; be=i+1; } } }
-        SYNC; if(mt&&t<nt){ part[t]=bv; ib[t]=(short)be; }
-        SYNC; if(mt&&t<8&&t<nt){ int b=t; _Pragma("unroll 1") for(int i=t+8;i<nt;i+=8) if(part[i]>part[b]) b=i; part[t]=part[b]; ib[t]=ib[b]; } // best of every 8th, then of those; equal: the earlier position
-        SYNC; if(mt&&!t){ int b=0; _Pragma("unroll 1") for(int i=1;i<min(nt,8);i++) if(part[i]>part[b]||(part[i]==part[b]&&ib[i]<ib[b])) b=i; sE[0]=ib[b]; }
+        SYNC; float pre=0,bv=-1e30f; int be=0; if(mt&&t<nt){ int j=0; // running sum of the pieces before this one, eight loads at a time
+            _Pragma("unroll 1") for(;j+8<=t;j+=8){ const float b0=part[j],b1=part[j+1],b2=part[j+2],b3=part[j+3],b4=part[j+4],b5=part[j+5],b6=part[j+6],b7=part[j+7]; pre+=b0; pre+=b1; pre+=b2; pre+=b3; pre+=b4; pre+=b5; pre+=b6; pre+=b7; } _Pragma("unroll 1") for(;j<t;j++) pre+=part[j];
+            _Pragma("unroll 1") for(int i=t*ch;i<min(eob,(t+1)*ch);i++){ pre+=buf[i]; float v=pre-lam*eobBits(R,X::ms,pt,i+1); if(v>bv){ bv=v; be=i+1; } } }
+        if(mt){ if(t>=nt) bv=-2e30f; _Pragma("unroll") for(int m=16;m;m>>=1){ const float f=__shfl_xor_sync(~0u,bv,m); const int g=__shfl_xor_sync(~0u,be,m); if(f>bv||(f==bv&&g<be)){ bv=f; be=g; } } } // best of each 32 threads, then of those; equal: the earlier position
+        SYNC; if(mt&&!(t&31)){ part[t>>5]=bv; ib[t>>5]=(short)be; }
+        SYNC; if(mt&&!t){ int b=0; _Pragma("unroll 1") for(int i=1;i<T>>5;i++) if(part[i]>part[b]) b=i; sE[0]=ib[b]; }
         SYNC; if(mt){ int cut=sE[0]; G=0; me=0; _Pragma("unroll 1") for(int k=t;k<K2;k+=T){ int si=iscanR<KW,KH>(k/KW,k%KW); if(si>=cut) q[k]=0; else { G+=buf[si]; if(q[k]) me=max(me,si+1); } } } SYNC; }
     if(on) part[t]=G; if(me) atomicMax(&sE[1],me); SYNC; { float a=total(part,t,T); if(!t) part[0]=a; } SYNC;
     eob=sE[1]; float g=part[0]-(eob?lam*(eobBits(R,X::ms,pt,eob)+(pt?R->skipC[TT][0]-R->skipC[TT][1]:R->skip[TT][0]-R->skip[TT][1])):0); if(g<=0||!on) eob=0;
@@ -860,13 +864,13 @@ template<int W,int H,bool IN,bool PK> DI void recon(const FP&P,int off,void*mem)
     do { const int pl=0,MW=W,MH=H,st=WA,px=X,py=Y,maxY=P.H8*8-1; const PX*S=P.src[0]+(size_t)py*st+px; PX*D=P.rec[0]+(size_t)py*st+px; // luma
         if(intra){ bool ha=Y>0,hl=X>0; const int M=MW;
             int maxX=P.W8*8-1,n8=N/8; bool tr=avTR(P,X8,Y8,n8),bl=avBL(P,X8,Y8,n8),dir=B.ymode&&B.ymode<9;
-            for(int i=t;i<(dir?2*M:M);i+=T){ int lx=min(i<M||tr?i:M-1,maxX-px),ly=min(i<M||bl?i:M-1,maxY-py); ab[i]=ha?D[lx-st]:hl?D[-1]:(128<<HS)-1; lf[i]=hl?D[(ptrdiff_t)ly*st-1]:ha?D[-st]:(128<<HS)+1; }
+            _Pragma("unroll 1") for(int i=t;i<(dir?2*M:M);i+=T){ int lx=min(i<M||tr?i:M-1,maxX-px),ly=min(i<M||bl?i:M-1,maxY-py); ab[i]=ha?D[lx-st]:hl?D[-1]:(128<<HS)-1; lf[i]=hl?D[(ptrdiff_t)ly*st-1]:ha?D[-st]:(128<<HS)+1; }
             if(!t) dcv[1]=0; if(!t) tlv[0]=ha&&hl?D[-st-1]:ha?D[-st]:hl?D[-1]:128<<HS;
             SYNC;
             if(t<8){ int q=0; _Pragma("unroll 1") for(int i=t;i<M;i+=8) q+=(ha?ab[i]:0)+(hl?lf[i]:0); atomicAdd(&dcv[1],q); } SYNC; if(!t){ const int n=(ha+hl)*M; dcv[0]=n?(dcv[1]+n/2)/n:128<<HS; }
             SYNC; int dc=dcv[0],tl=tlv[0];
             if(dir){ int an=ANG[B.ymode]+3*B.ang; auto fa=[&](int i)->int{ return i<0?tl:ab[i]; }; auto fl=[&](int i)->int{ return i<0?tl:lf[i]; }; _Pragma("unroll 1") for(int k=t;k<N*N;k+=T) pred[k]=(short)dirPred(an,N,k%N,k/N,fa,fl); }
-            else for(int k=t;k<N*N;k+=T){ int x=k%N,y=k/N; pred[k]=(short)ipred(B.ymode,N,x,y,ab[x],lf[y],ab[N-1],lf[N-1],tl,dc); } }
+            else _Pragma("unroll 1") for(int k=t;k<N*N;k+=T){ int x=k%N,y=k/N; pred[k]=(short)ipred(B.ymode,N,x,y,ab[x],lf[y],ab[N-1],lf[N-1],tl,dc); } }
         SYNC; if(B.skip&&P.zf&&!intra){ eobs[0]=0; break; } // decision already found luma empty
         auto prd=[&](int k)->int{ return IN?(int)pred[k]:(int)D[(size_t)(k/MW)*st+k%MW]; }; // k_mc left the inter prediction in the frame
         _Pragma("unroll 1") for(int k=t;k<MW*MH;k+=T) buf[k/MW*(MW+1)+k%MW]=(float)((int)S[(size_t)(k/MW)*st+k%MW]-prd(k));
@@ -878,7 +882,7 @@ template<int W,int H,bool IN,bool PK> DI void recon(const FP&P,int off,void*mem)
             markCells(P,X8,Y8,W/8,0); if(t<W/4){ int bad=0,o=P.W8*P.H8,k=t%(W/8); if(t<W/8){ if(X8&&Y8+k<P.H8) waitCell(P,X8-1,Y8+k,bad,o); } else if(Y8&&X8+k<P.W8) waitCell(P,X8+k,Y8-1,bad,o); if(bad) atomicAdd(P.done-1,1); } SYNC; __threadfence(); SYNC; }
         const int T2=T/2,v=t>=T2,u=t-v*T2,cs=CW*CH,st=WA/2,pb=v*64; const size_t po=(size_t)(Y/2)*st+X/2; const PX*S=P.src[1+v]+po; PX*D=P.rec[1+v]+po; float*cb=buf+v*(CW+1)*CH; short*cp=pred+(IN?v*cs:0); const int lvn=(CW<32?CW:32)*(CH<32?CH:32);
         if(intra){ const bool ha=Y>0,hl=X>0; const int maxX=P.W8*4-1,maxY=P.H8*4-1; short*a=ab+v*C,*l=lf+v*C;
-            for(int i=u;i<C;i+=T2){ int lx=min(i,maxX-X/2),ly=min(i,maxY-Y/2); a[i]=ha?D[lx-st]:hl?D[-1]:(128<<HS)-1; l[i]=hl?D[(ptrdiff_t)ly*st-1]:ha?D[-st]:(128<<HS)+1; }
+            _Pragma("unroll 1") for(int i=u;i<C;i+=T2){ int lx=min(i,maxX-X/2),ly=min(i,maxY-Y/2); a[i]=ha?D[lx-st]:hl?D[-1]:(128<<HS)-1; l[i]=hl?D[(ptrdiff_t)ly*st-1]:ha?D[-st]:(128<<HS)+1; }
             SYNC;
             if(!u){ int q=0,n=0; if(ha){ _Pragma("unroll 1") for(int i=0;i<C;i++) q+=a[i]; n+=C; } if(hl){ _Pragma("unroll 1") for(int i=0;i<C;i++) q+=l[i]; n+=C; } dcv[v]=n?(q+n/2)/n:128<<HS; }
             SYNC; const int dc=dcv[v]; int al=0;
