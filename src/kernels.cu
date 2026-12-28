@@ -850,7 +850,7 @@ template<int W,int H,bool IN,bool PAIR> __device__ int codeTx( /* inter blocks: 
 }
 DI void waitCell(const FP&P,int x,int y,int&bad,int o=0){ int g=y*P.W8+x; if(P.blk[g].ref!=REF_INTRA) return; volatile int*d=P.done+g+o; int n=0; while(*d!=P.stamp) if(++n>20000000){ bad=1; return; } }
 DI void markCells(const FP&P,int x,int y,int n,int o){ __threadfence(); SYNC; const int k=threadIdx.x; if(k<n*n&&y+k/n<P.H8&&x+k%n<P.W8) *(volatile int*)(P.done+o+(y+k/n)*P.W8+x+k%n)=P.stamp; }
-template<int W,int H,bool IN=true> struct RecMem { int sC[4]; float buf[(W+1)*H],part[128],sc[W<=16&&H<=16?4*W*H+2*W*W+(W==H?0:2*H*H):W>=64?1:W*(H<32?H:32)]; int sE[4],tlv[1],dcv[2],aS[2]; short pred[IN?W*H:1]; __align__(4) short ib[W*(H<32?H:32)]; short ab[IN&&W==H?2*W:1],lf[IN&&W==H?2*W:1],ac[IN&&W==H?W*W/4:1]; u8 lv[(W<32?W:32)*(H<32?H:32)*(W*H>1024?2:1)]; }; // scratch of one block
+template<int W,int H,bool IN=true> struct RecMem { int sC[4]; float buf[(W+1)*H],part[128],sc[W<=16&&H<=16?4*W*H+2*W*W+(W==H?0:2*H*H):W>=64?1:W*(H<32?H:32)]; int sE[4],tlv[1],dcv[2],aS[2]; short pred[IN?W*H:1]; __align__(4) short ib[W*(H<32?H:32)]; short ab[IN&&W==H?2*W:1],lf[IN&&W==H?2*W:1],ac[IN&&W==H&&W<=32?W*W/4:1]; u8 lv[(W<32?W:32)*(H<32?H:32)*(W*H>1024?2:1)]; }; // scratch of one block
 // IN: intra or inter blocks, PK: search the transform type. Separate kernels keep each one small enough for the instruction cache.
 template<int W,int H,bool IN,bool PK> DI void recon(const FP&P,int off,void*mem){ if(!IN&&P.blk[(P.list[off+blockIdx.x]>>16)*P.W8+(P.list[off+blockIdx.x]&0xffff)].skip==3) return; // finished by k_empty
     const int CW=W/2,CH=H/2,N=W,C=W/2,MX=(W>H?W:H)/8; int t=threadIdx.x,T=blockDim.x; u32 e=P.list[off+blockIdx.x]; int X8=e&0xffff,Y8=e>>16,X=X8*8,Y=Y8*8; Blk B=P.blk[Y8*P.W8+X8]; const bool intra=IN;
@@ -874,7 +874,7 @@ template<int W,int H,bool IN,bool PK> DI void recon(const FP&P,int off,void*mem)
         short*qc=P.coef+(size_t)sb*4096+z*64;
         if(PK&&typed&&P.txs) ty=Pick<W,H,(PK&&W<=16&&H<=16)>::run(P,buf,lv,sc,part,sE,intra,B.ymode); eobs[0]=codeTx<W,H,IN,false>(P,ty,sc,buf,lv,ib,sE,part,pred,qc,D,st,0,t,T,sE,true); if(!eobs[0]) ty=0; } while(0);
     { // both chroma planes at once: U on the first half of the threads, V on the second; every array is split the same way
-        if(intra&&W<=32){ // neighbours may start on this block's luma now; chroma needs only the chroma above and to the left
+        if(intra){ // neighbours may start on this block's luma now; chroma needs only the chroma above and to the left
             markCells(P,X8,Y8,W/8,0); if(t<W/4){ int bad=0,o=P.W8*P.H8,k=t%(W/8); if(t<W/8){ if(X8&&Y8+k<P.H8) waitCell(P,X8-1,Y8+k,bad,o); } else if(Y8&&X8+k<P.W8) waitCell(P,X8+k,Y8-1,bad,o); if(bad) atomicAdd(P.done-1,1); } SYNC; __threadfence(); SYNC; }
         const int T2=T/2,v=t>=T2,u=t-v*T2,cs=CW*CH,st=WA/2,pb=v*64; const size_t po=(size_t)(Y/2)*st+X/2; const PX*S=P.src[1+v]+po; PX*D=P.rec[1+v]+po; float*cb=buf+v*(CW+1)*CH; short*cp=pred+(IN?v*cs:0); const int lvn=(CW<32?CW:32)*(CH<32?CH:32);
         if(intra){ const bool ha=Y>0,hl=X>0; const int maxX=P.W8*4-1,maxY=P.H8*4-1; short*a=ab+v*C,*l=lf+v*C;
@@ -1059,7 +1059,6 @@ extern "C" __global__ void k_rec8(FP P,int o){lsq(P,o);__shared__ RecMem<8,8,fal
 extern "C" __global__ void k_rec16(FP P,int o){lsq(P,o);__shared__ RecMem<16,16,false> m;recon<16,16,false,true>(P,o,&m);}
 extern "C" __global__ void k_rec32(FP P,int o){lsq(P,o);__shared__ RecMem<32,32,false> m;recon<32,32,false,false>(P,o,&m);}
 extern "C" __global__ void k_rec64(FP P,int o){lsq(P,o);__shared__ RecMem<64,64,false> m;recon<64,64,false,false>(P,o,&m);}
-extern "C" __global__ void k_rec64i(FP P,int o){lsq(P,o);__shared__ RecMem<64,64> m;recon<64,64,true,false>(P,o,&m); __threadfence(); SYNC; u32 e=P.list[o+blockIdx.x]; int x=e&0xffff,y=e>>16,t=threadIdx.x,g=y*P.W8+x; if(t<64&&P.blk[g].ref==REF_INTRA&&x+(t&7)<P.W8&&y+(t>>3)<P.H8) P.done[g+(t>>3)*P.W8+(t&7)]=P.done[P.W8*P.H8+g+(t>>3)*P.W8+(t&7)]=P.stamp; }
 
 extern "C" __global__ void k_recr0(FP P,int o){lsq(P,o);__shared__ RecMem<16,8,false> m;recon<16,8,false,true>(P,o,&m);}
 extern "C" __global__ void k_recr1(FP P,int o){lsq(P,o);__shared__ RecMem<8,16,false> m;recon<8,16,false,true>(P,o,&m);}
@@ -1067,18 +1066,22 @@ extern "C" __global__ void k_recr2(FP P,int o){lsq(P,o);__shared__ RecMem<32,16,
 extern "C" __global__ void k_recr3(FP P,int o){lsq(P,o);__shared__ RecMem<16,32,false> m;recon<16,32,false,false>(P,o,&m);}
 extern "C" __global__ void k_recr4(FP P,int o){lsq(P,o);__shared__ RecMem<64,32,false> m;recon<64,32,false,false>(P,o,&m);}
 extern "C" __global__ void k_recr5(FP P,int o){lsq(P,o);__shared__ RecMem<32,64,false> m;recon<32,64,false,false>(P,o,&m);}
-// Intra blocks up to 32x32, many dependency waves per launch. The list is in dependency order and groups start in list order, so every block only waits for blocks already running.
-template<bool PK> DI void recmix(FP&P,int o){ lsq(P,o); u32 e=P.list[o+blockIdx.x]; int x=e&0xffff,y=e>>16,t=threadIdx.x,g=y*P.W8+x; Blk B=P.blk[g]; int n=1<<B.sw;
+// Intra blocks, many dependency waves per launch. The list is in dependency order and groups start in list order, so every block only waits for blocks already running.
+// BIG: also 64x64 blocks. They need twice the scratch memory, so fewer blocks run at once.
+template<bool PK,bool BIG> DI void recmix(FP&P,int o){ lsq(P,o); u32 e=P.list[o+blockIdx.x]; int x=e&0xffff,y=e>>16,t=threadIdx.x,g=y*P.W8+x; Blk B=P.blk[g]; int n=1<<B.sw;
     if(t<4*n+1){ int bad=0,k=t%n,cx=-1,cy=-1; // one thread per neighbouring cell: left, above, corner, then what steep angles read
         if(t<n){ if(y+k<P.H8) cx=x-1,cy=y+k; } else if(t<2*n){ if(x+k<P.W8) cx=x+k,cy=y-1; } else if(t==4*n) cx=x-1,cy=y-1;
         else if(B.ymode&&B.ymode<9){ int a=ANG[B.ymode]+3*B.ang; if(t<3*n){ if(a<90&&x+n+k<P.W8&&avTR(P,x,y,n)) cx=x+n+k,cy=y-1; } else if(a>180&&y+n+k<P.H8&&avBL(P,x,y,n)) cx=x-1,cy=y+n+k; }
         if(cx>=0&&cy>=0) waitCell(P,cx,cy,bad); if(bad) atomicAdd(P.done-1,1); }
     SYNC; __threadfence(); SYNC;
-    __shared__ union{ char a[sizeof(RecMem<8,8>)],b[sizeof(RecMem<16,16>)],c[sizeof(RecMem<32,32>)]; i64 d; } m; switch(B.sw){ case 0:recon<8,8,true,PK>(P,o,&m);break; case 1:recon<16,16,true,PK>(P,o,&m);break; default:recon<32,32,true,PK>(P,o,&m); } // 64x64 is launched on its own
+    __shared__ union{ char a[sizeof(RecMem<8,8>)],b[sizeof(RecMem<16,16>)],c[sizeof(RecMem<32,32>)],e[BIG?sizeof(RecMem<64,64>):1]; i64 d; } m; if(BIG&&B.sw==3) recon<64,64,true,false>(P,o,&m); else switch(B.sw){ case 0:recon<8,8,true,PK>(P,o,&m);break; case 1:recon<16,16,true,PK>(P,o,&m);break; default:recon<32,32,true,PK>(P,o,&m); }
     markCells(P,x,y,n,P.W8*P.H8);
 }
-extern "C" __global__ void k_recmix(FP P,int o){ recmix<true>(P,o); }
-extern "C" __global__ void k_recmixn(FP P,int o){ recmix<false>(P,o); } // no transform search
+// n: no transform search, b: also 64x64
+extern "C" __global__ void k_recmix(FP P,int o){ recmix<true,false>(P,o); }
+extern "C" __global__ void k_recmixn(FP P,int o){ recmix<false,false>(P,o); }
+extern "C" __global__ void k_recmixb(FP P,int o){ recmix<true,true>(P,o); }
+extern "C" __global__ void k_recmixnb(FP P,int o){ recmix<false,true>(P,o); }
 // ---------- temporal filter: a group handles four 8x8 cells, 16 threads each; weights per 4x4 ----------
 // AV1 sharp filter: keeps more detail when neighbours are blended (P.tfsh 1: luma, 2: also chroma, and no rounding before the blend)
 extern "C" __global__ void k_tf(FP P,float*acc,float*cnt,float n2){
