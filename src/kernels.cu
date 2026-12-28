@@ -1091,7 +1091,7 @@ extern "C" __global__ void k_recmixb(FP P,int o,int n,u32 c0){ recmix<true,true>
 extern "C" __global__ void k_recmixnb(FP P,int o,int n,u32 c0){ recmix<false,true>(P,o,n,c0); }
 // ---------- temporal filter: a group handles four 8x8 cells, 16 threads each; weights per 4x4 ----------
 // AV1 sharp filter: keeps more detail when neighbours are blended (P.tfsh 1: luma, 2: also chroma, and no rounding before the blend)
-extern "C" __global__ void k_tf(FP P,float*acc,float*cnt,float n2){
+extern "C" __global__ void k_tf(FP P,float*acc,float*cnt,float n2,float cl){ // n2: squared luma difference, cl: colour difference (8-bit steps) up to which a neighbour counts fully
     const int t=threadIdx.x&15,ci=threadIdx.x>>4,g=blockIdx.x*4+ci,gw=P.WA/8,x8=g%gw,y8=g/gw,X=x8*8,Y=y8*8; __shared__ int d2[4][12][2]; __shared__ float ws[4][4]; __shared__ __align__(16) short tb[4][15][8]; int(*d)[2]=d2[ci]; float*w=ws[ci]; short(*b)[8]=tb[ci];
     bool on=g<gw*(P.HA/8); const MV v=on?P.mvA[0][g]:mk(0,0); // on: this cell has something to add
     if(on&&t<12){ MV va=v,vb=v; const bool two=P.tfq&&qpair(v,va,vb); const TP qa=tposq(P,0,va,X-2,Y-2),qb=tposq(P,0,vb,X-2,Y-2); auto win=[&](const TP&q,u32*c){ const uint2*k=(const uint2*)(q.b+tof(P.SY,P.planeSz,q.x>>3,q.y+t)); const uint2 k0=k[0],k1=k[4],k2=k[8]; const bool o=q.x&4; const int h=(q.x&3)*8; const u32 m0=o?k0.y:k0.x,m1=o?k1.x:k0.y,m2=o?k1.y:k1.x,m3=o?k2.x:k1.y; c[0]=__funnelshift_r(m0,m1,h); c[1]=__funnelshift_r(m1,m2,h); c[2]=__funnelshift_r(m2,m3,h); }; int e[3]={0,0,0}; const int y=t-2; // squared error of the 12x12 window around the cell, by columns of four pixels
@@ -1101,7 +1101,13 @@ extern "C" __global__ void k_tf(FP P,float*acc,float*cnt,float n2){
             for(int i=0;i<3;i++) e[i]=(int)sq4(a[i],c[i],0); }
         else { const int sy=iclamp(Y+y,0,P.HA-1)-Y; const u8*S=P.src8+(size_t)(Y+sy)*P.WA+X; _Pragma("unroll 1") for(int x=0;x<12;x++){ const int sx=iclamp(X+x-2,0,P.WA-1)-X,k=(int)S[sx]-(two?(tpixq(P,0,va,X+sx,Y+sy)+tpixq(P,0,vb,X+sx,Y+sy)+1)>>1:tpixq(P,0,v,X+sx,Y+sy)); const int kk=k*k; if(x<4) e[0]+=kk; else if(x<8) e[1]+=kk; else e[2]+=kk; } }
         d[t][0]=e[0]+e[1]; d[t][1]=e[1]+e[2]; }
-    SYNC; if(on&&t<4){ int e=0,y0=(t>>1)*4; for(int y=0;y<8;y++) e+=d[y0+y][t&1]; const float r=e/64.f/n2; float z=expf(-2.f*fmaxf(0.f,r-1.f)); w[t]=z<0.02f?0:z; }
+    // Luma alone cannot tell a wave from skin of the same brightness. So compare the average colour of the 4x4 chroma pixels around each quarter of the cell, too; averages, because grain hardly changes them.
+    __shared__ short dcs[4][36][2]; short(*dc)[2]=dcs[ci];
+    if(on) _Pragma("unroll 1") for(int k=t;k<36;k+=16){ const int cx=X/2+k%6-1,cy=Y/2+k/6-1,sx=iclamp(cx,0,P.WA/2-1),sy=iclamp(cy,0,P.HA/2-1),fx=v.x&15,fy=v.y&15; const ptrdiff_t o=(ptrdiff_t)(cy+(v.y>>4))*P.SC+cx+(v.x>>4);
+        for(int p=0;p<2;p++){ const PX*R=P.refC[0][p]+o; const int q=((16-fx)*R[0]+fx*R[1])*(16-fy)+((16-fx)*R[P.SC]+fx*R[P.SC+1])*fy; dc[k][p]=(short)((int)P.src[1+p][(size_t)sy*(P.WA/2)+sx]-((q+128)>>8)); } }
+    SYNC; if(on&&t<4){ int e=0,y0=(t>>1)*4; for(int y=0;y<8;y++) e+=d[y0+y][t&1]; const float r=e/64.f/n2; float z=expf(-2.f*fmaxf(0.f,r-1.f));
+        if(cl>0){ int u=0,q=0; _Pragma("unroll 1") for(int k=0;k<16;k++){ const int s=((t>>1)*2+(k>>2))*6+(t&1)*2+(k&3); u+=dc[s][0]; q+=dc[s][1]; } const float a=u/16.f/(1<<HS),c=q/16.f/(1<<HS); z*=expf(-2.f*fmaxf(0.f,(a*a+c*c)/(cl*cl)-1.f)); }
+        w[t]=z<0.02f?0:z; }
     SYNC; on=on&&w[0]+w[1]+w[2]+w[3]!=0.f; if(on&&t<4&&w[t]>0) cnt[(size_t)(Y/4+(t>>1))*(P.WA/4)+X/4+(t&1)]+=w[t];
     const size_t nl=(size_t)P.WA*P.HA;
     for(int pl=0;pl<3;pl++){ const int n=pl?4:8,st=pl?P.WA/2:P.WA,rs=pl?P.SC:P.SY,px=pl?X/2:X,py=pl?Y/2:Y,fx=pl?v.x&15:(v.x&7)*2,fy=pl?v.y&15:(v.y&7)*2; const uint2 hx=pl?(P.tfsh>1?F8SP:F4P)[fx]:(P.tfsh?F8SP:F8P)[fx],hy=pl?(P.tfsh>1?F8SP:F4P)[fy]:(P.tfsh?F8SP:F8P)[fy]; const u32 wx[2]={hx.x,hx.y},wy[2]={hy.x,hy.y};
