@@ -39,7 +39,11 @@ static void die(const char*m,int e=0){ fprintf(stderr,"error: %s (%d)\n",m,e); e
 static string slurp(const string&p){ FILE*f=fopen(p.c_str(),"rb"); if(!f) return ""; fseek(f,0,SEEK_END); string s(ftell(f),0); fseek(f,0,SEEK_SET); fread(&s[0],1,s.size(),f); fclose(f); return s; }
 static double now(){ return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
+#ifdef _WIN32
 static void nap(){ static HANDLE t=CreateWaitableTimerExW(0,0,2/*high resolution*/,TIMER_ALL_ACCESS); LARGE_INTEGER d; d.QuadPart=-1000; if(!t){ Sleep(0); return; } SetWaitableTimer(t,&d,0,0,0,0); WaitForSingleObject(t,INFINITE); } // 0.1 ms; ordinary sleeps can take a 15 ms timer tick
+#else
+static void nap(){ usleep(100); } // 0.1 ms
+#endif
 // Kernels are compiled on first use for the card that is present (arch: 75 = compute capability 7.5). If the compiler does not know the card yet, PTX for the newest
 // generation it knows is stored instead and the driver translates it. CUARCH=61 forces another generation the same way, to test its code path.
 static CUmod loadKernels(const string&dir,int bd,int arch,bool load=true){ const char*fa=getenv("CUARCH"); bool ptx=fa&&!strchr(fa,'b'); if(fa) arch=atoi(fa); /* 86b: compile the final code instead, only to see whether it compiles */

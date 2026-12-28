@@ -76,6 +76,26 @@ You need a 64-bit Microsoft C++ compiler and NVRTC 12, NVIDIA's runtime compiler
 
 This makes `cuav1enc.exe`, `verify.exe` and `ffargs.exe` and copies the NVRTC files next to them.
 
+### Linux
+
+You need g++, a processor with AVX2, the NVIDIA driver and NVRTC 12 (see above; in the Python package it is the same `nvidia/cuda_nvrtc` folder).
+
+    ./build.sh
+
+The script looks for NVRTC in `CUDA_PATH`, `/usr/local/cuda` and the system folders. If it is somewhere else:
+
+    NVRTC_DIR=/path/to/cuda_nvrtc ./build.sh
+
+This makes `cuav1enc`, which needs the `src` folder next to it. `ffcuav1.cmd` and `verify` are for Windows only; on Linux, FFmpeg can be connected directly:
+
+    ffmpeg -v error -i in.mkv -map 0:v:0 -pix_fmt yuv420p10le -strict -1 -f yuv4mpegpipe - \
+      | ./cuav1enc -i - -o - --color 1:1:1 --preset best -q 120 \
+      | ffmpeg -v error -f ivf -i - -i in.mkv -map 0:v -map 1:a? -map 1:s? -c copy out.mkv
+
+`--color 1:1:1` marks the video as BT.709, which is right for most HD video. Unlike `ffcuav1.cmd`, this does not take over colour tags or HDR10 data from the input.
+
+Tested on Ubuntu with g++ 15.2, NVRTC 12.8, driver 580 and a GTX 1080 Ti. With this driver the video chip search is not available (it offers NVENC API 13.0, the encoder asks for 13.1), and `best` uses CUDA for it instead. `--stats` does not record the state of the machine on Linux.
+
 ## Check a file
 
     cuav1enc -i in.y4m -o out.ivf --recon out.yuv

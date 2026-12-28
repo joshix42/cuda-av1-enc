@@ -17,6 +17,7 @@ static const L2Tab g_l2;
 
 struct FrameRec { int poc,level,q; size_t bytes=0; BitLog b; std::map<std::string,double> host; };
 
+#ifdef _WIN32
 // Samples what else the machine is doing, because a game stream or power-plan change silently ruins fps figures.
 struct Machine {
     std::thread th; std::atomic<bool> stop{false}; std::vector<double> clk,mem,util,enc,temp,pow_,cpuOther,cpuSelf,cpuPerf; unsigned maxClk=0; unsigned long long thr=0; std::string plan,overlay; bool ac=true; int othEnc=0;
@@ -41,3 +42,6 @@ struct Machine {
     static void put(FILE*f,const char*n,std::vector<double> v){ if(v.empty()){ fprintf(f,"\"%s\":null,",n); return; } double s=0; for(double x:v) s+=x; std::sort(v.begin(),v.end()); fprintf(f,"\"%s\":{\"min\":%.1f,\"med\":%.1f,\"avg\":%.1f,\"max\":%.1f},",n,v[0],v[v.size()/2],s/v.size(),v.back()); }
     void json(FILE*f){ fprintf(f,"\"machine\":{\"plan\":\"%s\",\"mode\":\"%s\",\"ac\":%d,\"gpu_max_mhz\":%u,\"throttle\":%llu,",plan.c_str(),overlay.c_str(),(int)ac,maxClk,thr); put(f,"gpu_mhz",clk); put(f,"mem_mhz",mem); put(f,"gpu_util",util); put(f,"nvenc_util",enc); put(f,"gpu_temp",temp); put(f,"gpu_watt",pow_); put(f,"cpu_other",cpuOther); put(f,"cpu_self",cpuSelf); put(f,"cpu_perf",cpuPerf); fprintf(f,"\"samples\":%zu}",cpuSelf.size()); }
 };
+#else
+struct Machine { void start(){} void end(){} void json(FILE*f){ fprintf(f,"\"machine\":{}"); } }; // not sampled on Linux
+#endif
