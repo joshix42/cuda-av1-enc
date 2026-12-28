@@ -53,6 +53,10 @@ DI void tld(const FP&P,const TP&q,int i,uint2&u,uint2&v){ const uint2*k=(const u
 struct TR{ const u8*p; int z; }; // the rows of one parity: f, f+2, f+4, ...
 DI TR trb(const FP&P,const TP&q,int f){ const int y=q.y+f; TR e; e.p=q.b+((y&1)?P.planeSz>>1:0)+(q.x>>3)*32; e.z=y>>1; return e; }
 DI void trl(const FP&P,const TR&e,int k,uint2&u,uint2&v){ const int z=e.z+k; const uint2*a=(const uint2*)(e.p+(z>>2)*(P.SY*4)+(z&3)*8); u=a[0]; v=a[4]; }
+DI void trl4(const FP&P,const TR&e,uint2*u,uint2*v){ // rows 0 to 3 at once, two rows with each load: fewer trips to memory
+    const int h=e.z>>1; auto at=[&](int k){ const int g=h+k; return (const uint4*)(e.p+(g>>1)*(P.SY*4)+(g&1)*16); }; const uint4*a0=at(0),*a1=at(1); const uint4 u0=a0[0],v0=a0[2],u1=a1[0],v1=a1[2];
+    if(e.z&1){ const uint2*a2=(const uint2*)at(2); const uint2 u2=a2[0],v2=a2[4]; u[0]=make_uint2(u0.z,u0.w); u[1]=make_uint2(u1.x,u1.y); u[2]=make_uint2(u1.z,u1.w); u[3]=u2; v[0]=make_uint2(v0.z,v0.w); v[1]=make_uint2(v1.x,v1.y); v[2]=make_uint2(v1.z,v1.w); v[3]=v2; }
+    else { u[0]=make_uint2(u0.x,u0.y); u[1]=make_uint2(u0.z,u0.w); u[2]=make_uint2(u1.x,u1.y); u[3]=make_uint2(u1.z,u1.w); v[0]=make_uint2(v0.x,v0.y); v[1]=make_uint2(v0.z,v0.w); v[2]=make_uint2(v1.x,v1.y); v[3]=make_uint2(v1.z,v1.w); } }
 DI void tw3(int x,const uint2&u,const uint2&v,u32&m0,u32&m1,u32&m2){ const bool o=x&4; m0=o?u.y:u.x; m1=o?v.x:u.y; m2=o?v.y:v.x; } // three words from the one that holds pixel x on
 DI void tal(int x,const uint2&u,const uint2&v,u32&a,u32&b){ u32 m0,m1,m2; tw3(x,u,v,m0,m1,m2); const int h=(x&3)*8; a=__funnelshift_r(m0,m1,h); b=__funnelshift_r(m1,m2,h); }
 DI TP tposq(const FP&P,int r,MV v,int X,int Y){ TP q; q.b=P.refT[r]+(size_t)P.planeSz*((v.y&4)>>1|(v.x&4)>>2); q.x=X+(v.x>>3)+PAD; q.y=Y+(v.y>>3)+PAD; return q; } // the noise filter keeps only the four half-pel planes
@@ -201,32 +205,33 @@ DI int med3(int a,int b,int c){ return max(min(a,b),min(max(a,b),c)); }
 DI bool qpair(MV v,MV&a,MV&b){ const int x=(v.x&7)>>1,y=(v.y&7)>>1; a=b=v; if(!((x|y)&1)) return false; if(x&y&1){ a=mk(v.x+(2-x)*2,v.y+(y==1?-2:2)); b=mk(v.x+(x==1?-2:2),v.y+(2-y)*2); } else if(x&1){ a.x-=2; b.x+=2; } else { a.y-=2; b.y+=2; } return true; }
 DI u32 avg4(u32 a,u32 b){ return (a|b)-(((a^b)>>1)&0x7f7f7f7f); }
 // Launch bounds here and below: groups that should fit on a multiprocessor at once. The compiler then uses fewer registers; steps that wait for memory gain 4 to 18 %, measured one by one.
-extern "C" __global__ void __launch_bounds__(256,4) k_refine(FP P,int pass,int s0,int ns,int gated){ // candidate merge + subpel refinement; id = (sb*ns + size-s0)*2 + ref
-    int sb=(blockIdx.x>>1)/ns,s=s0+(blockIdx.x>>1)%ns,r=blockIdx.x&1,t=threadIdx.x,T=blockDim.x; if(r>=P.nref) return;
+// Candidate merge + subpel refinement of all blocks of size 8<<s in a superblock. One reference after the other: groups that run at the same time then read the same part of memory. The size is fixed at compile time: each kernel is a third shorter than one for all sizes, and nothing is divided by a variable. Q: for the noise filter.
+template<int s,bool Q> DI void refine(FP&P,int pass,int gated){
+    const int ln=3-s,n=1<<ln,lb=2*ln,nb=1<<lb; int sb=blockIdx.x,r=blockIdx.y,t=threadIdx.x,T=blockDim.x;
     int SX=(sb%P.sbW)*8,SYy=(sb/P.sbW)*8; MV*in=(pass&1)?P.mvB[r]:P.mvA[r],*out=(pass&1)?P.mvA[r]:P.mvB[r];
-    __shared__ int cost[64]; __shared__ MV cur[64]; __shared__ u32 sc8[12][64]; __shared__ int cst[12*64]; __shared__ __align__(4) MV cv[12*64]; __shared__ u32 dm[64]; __shared__ MV prd[64]; __shared__ int nu[1];
-    int n=8>>s,nb=n*n,gw=P.WA/8>>s,gh=P.HA/8>>s; MV*f=in+P.fofs[s]; size_t PS=P.planeSz;
-    if(t<nb){ int x=(SX>>s)+t%n,y=(SYy>>s)+t/n; MV z=mk(0,0),L=x?f[y*gw+x-1]:z,T2=y?f[(y-1)*gw+x]:L,Q=(y&&x<gw-1)?f[(y-1)*gw+x+1]:T2; if(!x) L=T2; prd[t]=mk(med3(L.x,T2.x,Q.x),med3(L.y,T2.y,Q.y)); cost[t]=1<<30; cur[t]=f[y*gw+x]; }
+    __shared__ int cost[nb]; __shared__ MV cur[nb]; __shared__ u32 sc8[12][64]; __shared__ int cst[12*nb]; __shared__ __align__(4) MV cv[12*nb]; __shared__ u32 dm[nb]; __shared__ MV prd[nb]; __shared__ int nu[1];
+    int gw=P.WA/8>>s,gh=P.HA/8>>s; MV*f=in+P.fofs[s];
+    if(t<nb){ int x=(SX>>s)+(t&(n-1)),y=(SYy>>s)+(t>>ln); MV z=mk(0,0),L=x?f[y*gw+x-1]:z,T2=y?f[(y-1)*gw+x]:L,Q=(y&&x<gw-1)?f[(y-1)*gw+x+1]:T2; if(!x) L=T2; prd[t]=mk(med3(L.x,T2.x,Q.x),med3(L.y,T2.y,Q.y)); cost[t]=1<<30; cur[t]=f[y*gw+x]; }
     int cx=t&7,cy=(t>>3)&7,bi=(cy>>s)*n+(cx>>s),q4=t>>6; const u8*S=P.src8+(size_t)(SYy*8+cy*8)*P.WA+SX*8+cx*8; u32 src[16];
     SYNC;
-    if((gated&&!P.act[sb])||(P.plan&&!(P.pm[sb]>>s&1))){ if(t<nb&&!(pass&1)) out[P.fofs[s]+((SYy>>s)+t/n)*gw+(SX>>s)+t%n]=cur[t]; return; } // not searched, but neighbours read these vectors
+    if((gated&&!P.act[sb])||(P.plan&&!(P.pm[sb]>>s&1))){ if(t<nb&&!(pass&1)) out[P.fofs[s]+((SYy>>s)+(t>>ln))*gw+(SX>>s)+(t&(n-1))]=cur[t]; return; } // not searched, but neighbours read these vectors
     #pragma unroll
     for(int i=0;i<8;i++){ const uint2 w=*(const uint2*)(S+i*P.WA); src[2*i]=w.x; src[2*i+1]=w.y; }
-    auto use=[&](int b)->bool{ if(!P.plan) return true; const int x=SX+((b%n)<<s),y=SYy+((b/n)<<s); return x<P.W8&&y<P.H8&&P.blk[y*P.W8+x].sw==s; }; const bool mine=use(bi); // leaf frames: only blocks of the chosen partition
-    __shared__ MV cen[64]; __shared__ u8 dg[64]; for(int bt=0;bt<4;bt++){ int c0=bt==0?0:bt==1?11:19,nc=bt==0?(pass==1?7:(s?11:8)):bt==1?8:bt==2?4:1; if((pass==0&&bt>=2)||(pass==1&&(bt==1||P.hpel))&&bt||(pass==2&&bt>=2&&P.hpel)||(bt==1&&P.nohalf)||(pass==4&&bt&&(bt<2||!P.q64))) continue; /* pass 4: 64x64 takes the best finished vector of its quarters */ /* quarter-pel: the four straight neighbours, then the diagonal between the better ones */ /* pass 2: both in one */
-        for(int i=t;i<nc*nb;i+=T){ int c=c0+i/nb,b=i%nb,bx=(b%n)<<s,by=(b/n)<<s,x=(SX+bx)>>s,y=(SYy+by)>>s; MV v; // candidate vectors
+    auto use=[&](int b)->bool{ if(!P.plan) return true; const int x=SX+(((b&(n-1)))<<s),y=SYy+(((b>>ln))<<s); return x<P.W8&&y<P.H8&&P.blk[y*P.W8+x].sw==s; }; const bool mine=use(bi); // leaf frames: only blocks of the chosen partition
+    __shared__ MV cen[nb]; __shared__ u8 dg[nb]; for(int bt=0;bt<4;bt++){ int c0=bt==0?0:bt==1?11:19,nc=bt==0?(pass==1?7:(s?11:8)):bt==1?8:bt==2?4:1; if((pass==0&&bt>=2)||(pass==1&&(bt==1||P.hpel))&&bt||(pass==2&&bt>=2&&P.hpel)||(bt==1&&P.nohalf)||(pass==4&&bt&&(bt<2||!P.q64))) continue; /* pass 4: 64x64 takes the best finished vector of its quarters */ /* quarter-pel: the four straight neighbours, then the diagonal between the better ones */ /* pass 2: both in one */
+        for(int i=t;i<nc*nb;i+=T){ int c=c0+(i>>lb),b=(i&(nb-1)),bx=((b&(n-1)))<<s,by=((b>>ln))<<s,x=(SX+bx)>>s,y=(SYy+by)>>s; MV v; // candidate vectors
             if(c<11){ switch(c){ case 0:v=f[y*gw+x];break; case 1:v=f[y*gw+max(x-1,0)];break; case 2:v=f[y*gw+min(x+1,gw-1)];break; case 3:v=f[max(y-1,0)*gw+x];break; case 4:v=f[min(y+1,gh-1)*gw+x];break; case 5:v=prd[b];break;
-                    case 6:v=s<3?in[fidx(P,s+1,SX+bx,SYy+by)]:mk(0,0);break; default: if(s>0){ int q=c-7,h=1<<(s-1); v=in[fidx(P,s-1,SX+bx+(q&1)*h,SYy+by+(q>>1)*h)]; } else v=mk(0,0); } }
+                    case 6:v=s<3?in[fidx(P,s+1,SX+bx,SYy+by)]:mk(0,0);break; default: if(s>0){ int q=c-7,h=1<<(s>0?s-1:0); v=in[fidx(P,s-1,SX+bx+(q&1)*h,SYy+by+(q>>1)*h)]; } else v=mk(0,0); } }
             else if(bt==2){ const int k=c-19; v=mk(cur[b].x+(k==1?-2:k==2?2:0),cur[b].y+(k==0?-2:k==3?2:0)); if(!k) cen[b]=cur[b]; } else if(bt==3) v=mk(cen[b].x+(dg[b]&1?2:-2),cen[b].y+(dg[b]&2?2:-2));
             else { int st=c<19?4:2,k=(c-11)&7; if(k>=4)k++; v=mk(cur[b].x+(k%3-1)*st,cur[b].y+(k/3-1)*st); }
             if(!mvok(P,(SX+bx)*8,(SYy+by)*8,8<<s,v.x,v.y)||!use(b)) v=mk(-32768,0); cv[i]=v; }
         SYNC;
         if(!bt){ if(!t) nu[0]=0; if(t<nb) dm[t]=0; SYNC; // neighbours often agree: test each vector once. dm: bit c set = first occurrence of candidate c
-            for(int i=t;i<nc*nb;i+=T){ int c=i/nb,b=i%nb; const u32 v=*(u32*)&cv[i]; bool dup=cv[i].x==-32768; for(int j=0;j<c&&!dup;j++) dup=*(u32*)&cv[j*nb+b]==v; if(!dup) atomicOr(&dm[b],1u<<c); }
+            for(int i=t;i<nc*nb;i+=T){ int c=(i>>lb),b=(i&(nb-1)); const u32 v=*(u32*)&cv[i]; bool dup=cv[i].x==-32768; for(int j=0;j<c&&!dup;j++) dup=*(u32*)&cv[j*nb+b]==v; if(!dup) atomicOr(&dm[b],1u<<c); }
             SYNC; if(t<nb){ int u=0; for(u32 m=dm[t];m;m&=m-1){ int c=__ffs(m)-1; if(u!=c) cv[u*nb+t]=cv[c*nb+t]; u++; } for(int c=u;c<nc;c++) cv[c*nb+t]=mk(-32768,0); atomicMax(&nu[0],u); } SYNC; nc=nu[0]; SYNC; }
         if(bt==1&&!mine) ; else if(bt==1){ // the half-pel ring: left/right neighbours are one pixel apart in the same plane, up/down one row, so each thread reads once for two candidates
             const MV m=cur[bi]; const int vx=q4==3?m.x:m.x-4,vy=q4==1?m.y:q4==2?m.y+4:m.y-4; static const u8 ca[4]={0,3,5,1},cb[4]={2,4,7,6}; u32 a=0,b=0;
-            const TP q=tpos(P,r,mk(vx,vy),(SX+cx)*8,(SYy+cy)*8); const int h=(q.x&3)*8,step=s?2:1; auto row=[&](int y,u32&x0,u32&x1,u32&x2){ uint2 u,v; tld(P,q,y,u,v); tw3(q.x,u,v,x0,x1,x2); };
+            const TP q=(Q?tposq:tpos)(P,r,mk(vx,vy),(SX+cx)*8,(SYy+cy)*8); const int h=(q.x&3)*8,step=s?2:1; auto row=[&](int y,u32&x0,u32&x1,u32&x2){ uint2 u,v; tld(P,q,y,u,v); tw3(q.x,u,v,x0,x1,x2); };
             if(q4<3){
                 #pragma unroll
                 for(int i=0;i<8;i+=2){ u32 x0,x1,x2; row(i,x0,x1,x2); a+=__vsadu4(src[2*i],__funnelshift_r(x0,x1,h))+__vsadu4(src[2*i+1],__funnelshift_r(x1,x2,h)); b+=__vsadu4(src[2*i],__funnelshift_rc(x0,x1,h+8))+__vsadu4(src[2*i+1],__funnelshift_rc(x1,x2,h+8));
@@ -235,73 +240,28 @@ extern "C" __global__ void __launch_bounds__(256,4) k_refine(FP P,int pass,int s
                 #pragma unroll
                 for(int i=0;i<=8;i++){ if(s&&i==8) continue; u32 x0,x1,x2; row(i,x0,x1,x2); const u32 u=__funnelshift_r(x0,x1,h),v=__funnelshift_r(x1,x2,h); if(i<8&&!(i&(step-1))) a+=__vsadu4(src[2*(i&7)],u)+__vsadu4(src[2*(i&7)+1],v); if(i&&!((i-1)&(step-1))) b+=__vsadu4(src[2*(i-1)],u)+__vsadu4(src[2*(i-1)+1],v); } }
             if(s){ a*=2; b*=2; } sc8[ca[q4]][cy*8+cx]=a; sc8[cb[q4]][cy*8+cx]=b; }
-        else for(int c=q4;c<nc;c+=4){ MV v=cv[c*nb+bi]; u32 a=1<<20; if(v.x!=-32768){ a=0; const TP q=tpos(P,r,v,(SX+cx)*8,(SYy+cy)*8);
-{ const TR e=trb(P,q,0); uint2 x[4],w[4];
+        else for(int c=q4;c<nc;c+=4){ MV v=cv[c*nb+bi]; u32 a=1<<20; if(v.x!=-32768){ a=0; MV va=v,vb=v; const bool two=Q&&qpair(v,va,vb); const TP qa=(Q?tposq:tpos)(P,r,va,(SX+cx)*8,(SYy+cy)*8),qb=Q?tposq(P,r,vb,(SX+cx)*8,(SYy+cy)*8):qa;
+                #pragma unroll
+                for(int f=0;f<(s?1:2);f++){ uint2 x[4],w[4],y[4],z[4]; trl4(P,trb(P,qa,f),x,w); if(two) trl4(P,trb(P,qb,f),y,z); // rows of one parity; larger blocks look at the even ones only
                     #pragma unroll
-                    for(int i=0;i<4;i++) trl(P,e,i,x[i],w[i]);
-                    #pragma unroll
-                    for(int i=0;i<4;i++){ u32 k0,k1; tal(q.x,x[i],w[i],k0,k1); a+=__vsadu4(src[4*i+0],k0)+__vsadu4(src[4*i+1],k1); } } if(s) a*=2; else { const TR e=trb(P,q,1); uint2 x[4],w[4];
-                    #pragma unroll
-                    for(int i=0;i<4;i++) trl(P,e,i,x[i],w[i]);
-                    #pragma unroll
-                    for(int i=0;i<4;i++){ u32 k0,k1; tal(q.x,x[i],w[i],k0,k1); a+=__vsadu4(src[4*i+2],k0)+__vsadu4(src[4*i+3],k1); } } } sc8[c][cy*8+cx]=a; }
+                    for(int i=0;i<4;i++){ u32 k0,k1; tal(qa.x,x[i],w[i],k0,k1); if(two){ u32 l0,l1; tal(qb.x,y[i],z[i],l0,l1); k0=avg4(k0,l0); k1=avg4(k1,l1); } a+=__vsadu4(src[4*i+2*f],k0)+__vsadu4(src[4*i+2*f+1],k1); } }
+                if(s) a*=2; } sc8[c][cy*8+cx]=a; }
         SYNC;
-        const int e=s>1?1<<s:0; if(e){ for(int i=t;i<nc*8*n;i+=T){ const int k=i%(8*n); u32*q=&sc8[i/(8*n)][(k>>(3-s))*8+(k&(n-1))*e]; u32 a=q[0]+q[1]+q[2]+q[3]; if(s==3) a+=q[4]+q[5]+q[6]+q[7]; q[0]=a; } SYNC; }
-        for(int i=t;i<nc*nb;i+=T){ int c=i/nb,b=i%nb,bx=(b%n)<<s,by=(b/n)<<s; u32 a=0; const u32*q=&sc8[c][by*8+bx]; if(e) for(int v=0;v<e;v++) a+=q[v*8]; else if(s) a=q[0]+q[1]+q[8]+q[9]; else a=q[0]; MV v=cv[i],p=prd[b]; int d=(v.x!=p.x||v.y!=p.y)?3+mvlen((v.x-p.x)>>1)+mvlen((v.y-p.y)>>1):0; cst[i]=(int)a+(int)(P.lamSad*d); }
+        const int e=s>1?1<<s:0; if(e){ for(int i=t;i<nc*8*n;i+=T){ const int k=(i&(8*n-1)); u32*q=&sc8[(i>>(3+ln))][(k>>(3-s))*8+(k&(n-1))*e]; u32 a=q[0]+q[1]+q[2]+q[3]; if(s==3) a+=q[4]+q[5]+q[6]+q[7]; q[0]=a; } SYNC; }
+        for(int i=t;i<nc*nb;i+=T){ int c=(i>>lb),b=(i&(nb-1)),bx=((b&(n-1)))<<s,by=((b>>ln))<<s; u32 a=0; const u32*q=&sc8[c][by*8+bx]; if(e) for(int v=0;v<e;v++) a+=q[v*8]; else if(s) a=q[0]+q[1]+q[8]+q[9]; else a=q[0]; MV v=cv[i],p=prd[b]; int d=(v.x!=p.x||v.y!=p.y)?3+mvlen((v.x-p.x)>>1)+mvlen((v.y-p.y)>>1):0; cst[i]=(int)a+(int)(P.lamSad*d); }
         SYNC;
         if(t<nb){ if(bt==2) dg[t]=(u8)((cst[2*nb+t]<cst[nb+t])|(cst[3*nb+t]<cst[t])<<1); int bk=cost[t]; MV bv=cur[t]; for(int c=0;c<nc;c++){ int k=cst[c*nb+t]; if(k<bk&&cv[c*nb+t].x!=-32768){ bk=k; bv=cv[c*nb+t]; } } cost[t]=bk; cur[t]=bv; }
         SYNC; }
-    if(t<nb) out[P.fofs[s]+((SYy>>s)+t/n)*gw+(SX>>s)+t%n]=cur[t];
+    if(t<nb) out[P.fofs[s]+((SYy>>s)+(t>>ln))*gw+(SX>>s)+(t&(n-1))]=cur[t];
 }
-
-extern "C" __global__ void __launch_bounds__(256,4) k_refineq(FP P,int pass,int s0,int ns,int gated){ // candidate merge + subpel refinement; id = (sb*ns + size-s0)*2 + ref
-    int sb=(blockIdx.x>>1)/ns,s=s0+(blockIdx.x>>1)%ns,r=blockIdx.x&1,t=threadIdx.x,T=blockDim.x; if(r>=P.nref) return;
-    int SX=(sb%P.sbW)*8,SYy=(sb/P.sbW)*8; MV*in=(pass&1)?P.mvB[r]:P.mvA[r],*out=(pass&1)?P.mvA[r]:P.mvB[r];
-    __shared__ int cost[64]; __shared__ MV cur[64]; __shared__ u32 sc8[12][64]; __shared__ int cst[12*64]; __shared__ __align__(4) MV cv[12*64]; __shared__ u32 dm[64]; __shared__ MV prd[64]; __shared__ int nu[1];
-    int n=8>>s,nb=n*n,gw=P.WA/8>>s,gh=P.HA/8>>s; MV*f=in+P.fofs[s]; size_t PS=P.planeSz;
-    if(t<nb){ int x=(SX>>s)+t%n,y=(SYy>>s)+t/n; MV z=mk(0,0),L=x?f[y*gw+x-1]:z,T2=y?f[(y-1)*gw+x]:L,Q=(y&&x<gw-1)?f[(y-1)*gw+x+1]:T2; if(!x) L=T2; prd[t]=mk(med3(L.x,T2.x,Q.x),med3(L.y,T2.y,Q.y)); cost[t]=1<<30; cur[t]=f[y*gw+x]; }
-    int cx=t&7,cy=(t>>3)&7,bi=(cy>>s)*n+(cx>>s),q4=t>>6; const u8*S=P.src8+(size_t)(SYy*8+cy*8)*P.WA+SX*8+cx*8; u32 src[16];
-    SYNC;
-    if((gated&&!P.act[sb])||(P.plan&&!(P.pm[sb]>>s&1))){ if(t<nb&&!(pass&1)) out[P.fofs[s]+((SYy>>s)+t/n)*gw+(SX>>s)+t%n]=cur[t]; return; } // not searched, but neighbours read these vectors
-    #pragma unroll
-    for(int i=0;i<8;i++){ const uint2 w=*(const uint2*)(S+i*P.WA); src[2*i]=w.x; src[2*i+1]=w.y; }
-    auto use=[&](int b)->bool{ if(!P.plan) return true; const int x=SX+((b%n)<<s),y=SYy+((b/n)<<s); return x<P.W8&&y<P.H8&&P.blk[y*P.W8+x].sw==s; }; const bool mine=use(bi); // leaf frames: only blocks of the chosen partition
-    __shared__ MV cen[64]; __shared__ u8 dg[64]; for(int bt=0;bt<4;bt++){ int c0=bt==0?0:bt==1?11:19,nc=bt==0?(pass==1?7:(s?11:8)):bt==1?8:bt==2?4:1; if((pass==0&&bt>=2)||(pass==1&&(bt==1||P.hpel))&&bt||(pass==2&&bt>=2&&P.hpel)||(bt==1&&P.nohalf)||(pass==4&&bt&&(bt<2||!P.q64))) continue; /* pass 4: 64x64 takes the best finished vector of its quarters */ /* quarter-pel: the four straight neighbours, then the diagonal between the better ones */ /* pass 2: both in one */
-        for(int i=t;i<nc*nb;i+=T){ int c=c0+i/nb,b=i%nb,bx=(b%n)<<s,by=(b/n)<<s,x=(SX+bx)>>s,y=(SYy+by)>>s; MV v; // candidate vectors
-            if(c<11){ switch(c){ case 0:v=f[y*gw+x];break; case 1:v=f[y*gw+max(x-1,0)];break; case 2:v=f[y*gw+min(x+1,gw-1)];break; case 3:v=f[max(y-1,0)*gw+x];break; case 4:v=f[min(y+1,gh-1)*gw+x];break; case 5:v=prd[b];break;
-                    case 6:v=s<3?in[fidx(P,s+1,SX+bx,SYy+by)]:mk(0,0);break; default: if(s>0){ int q=c-7,h=1<<(s-1); v=in[fidx(P,s-1,SX+bx+(q&1)*h,SYy+by+(q>>1)*h)]; } else v=mk(0,0); } }
-            else if(bt==2){ const int k=c-19; v=mk(cur[b].x+(k==1?-2:k==2?2:0),cur[b].y+(k==0?-2:k==3?2:0)); if(!k) cen[b]=cur[b]; } else if(bt==3) v=mk(cen[b].x+(dg[b]&1?2:-2),cen[b].y+(dg[b]&2?2:-2));
-            else { int st=c<19?4:2,k=(c-11)&7; if(k>=4)k++; v=mk(cur[b].x+(k%3-1)*st,cur[b].y+(k/3-1)*st); }
-            if(!mvok(P,(SX+bx)*8,(SYy+by)*8,8<<s,v.x,v.y)||!use(b)) v=mk(-32768,0); cv[i]=v; }
-        SYNC;
-        if(!bt){ if(!t) nu[0]=0; if(t<nb) dm[t]=0; SYNC; // neighbours often agree: test each vector once. dm: bit c set = first occurrence of candidate c
-            for(int i=t;i<nc*nb;i+=T){ int c=i/nb,b=i%nb; const u32 v=*(u32*)&cv[i]; bool dup=cv[i].x==-32768; for(int j=0;j<c&&!dup;j++) dup=*(u32*)&cv[j*nb+b]==v; if(!dup) atomicOr(&dm[b],1u<<c); }
-            SYNC; if(t<nb){ int u=0; for(u32 m=dm[t];m;m&=m-1){ int c=__ffs(m)-1; if(u!=c) cv[u*nb+t]=cv[c*nb+t]; u++; } for(int c=u;c<nc;c++) cv[c*nb+t]=mk(-32768,0); atomicMax(&nu[0],u); } SYNC; nc=nu[0]; SYNC; }
-        if(bt==1&&!mine) ; else if(bt==1){ // the half-pel ring: left/right neighbours are one pixel apart in the same plane, up/down one row, so each thread reads once for two candidates
-            const MV m=cur[bi]; const int vx=q4==3?m.x:m.x-4,vy=q4==1?m.y:q4==2?m.y+4:m.y-4; static const u8 ca[4]={0,3,5,1},cb[4]={2,4,7,6}; u32 a=0,b=0;
-            const TP q=tposq(P,r,mk(vx,vy),(SX+cx)*8,(SYy+cy)*8); const int h=(q.x&3)*8,step=s?2:1; auto row=[&](int y,u32&x0,u32&x1,u32&x2){ uint2 u,v; tld(P,q,y,u,v); tw3(q.x,u,v,x0,x1,x2); };
-            if(q4<3){
-                #pragma unroll
-                for(int i=0;i<8;i+=2){ u32 x0,x1,x2; row(i,x0,x1,x2); a+=__vsadu4(src[2*i],__funnelshift_r(x0,x1,h))+__vsadu4(src[2*i+1],__funnelshift_r(x1,x2,h)); b+=__vsadu4(src[2*i],__funnelshift_rc(x0,x1,h+8))+__vsadu4(src[2*i+1],__funnelshift_rc(x1,x2,h+8));
-                    if(!s){ row(i+1,x0,x1,x2); a+=__vsadu4(src[2*i+2],__funnelshift_r(x0,x1,h))+__vsadu4(src[2*i+3],__funnelshift_r(x1,x2,h)); b+=__vsadu4(src[2*i+2],__funnelshift_rc(x0,x1,h+8))+__vsadu4(src[2*i+3],__funnelshift_rc(x1,x2,h+8)); } } }
-            else {
-                #pragma unroll
-                for(int i=0;i<=8;i++){ if(s&&i==8) continue; u32 x0,x1,x2; row(i,x0,x1,x2); const u32 u=__funnelshift_r(x0,x1,h),v=__funnelshift_r(x1,x2,h); if(i<8&&!(i&(step-1))) a+=__vsadu4(src[2*(i&7)],u)+__vsadu4(src[2*(i&7)+1],v); if(i&&!((i-1)&(step-1))) b+=__vsadu4(src[2*(i-1)],u)+__vsadu4(src[2*(i-1)+1],v); } }
-            if(s){ a*=2; b*=2; } sc8[ca[q4]][cy*8+cx]=a; sc8[cb[q4]][cy*8+cx]=b; }
-        else for(int c=q4;c<nc;c+=4){ MV v=cv[c*nb+bi]; u32 a=1<<20; if(v.x!=-32768){ a=0; MV va,vb; const bool two=qpair(v,va,vb); const TP qa=tposq(P,r,va,(SX+cx)*8,(SYy+cy)*8),qb=tposq(P,r,vb,(SX+cx)*8,(SYy+cy)*8);
-                { const TR ea=trb(P,qa,0),eb=trb(P,qb,0);
-                    #pragma unroll
-                    for(int i=0;i<4;i++){ uint2 u,w; u32 k0,k1; trl(P,ea,i,u,w); tal(qa.x,u,w,k0,k1); if(two){ u32 l0,l1; trl(P,eb,i,u,w); tal(qb.x,u,w,l0,l1); k0=avg4(k0,l0); k1=avg4(k1,l1); } a+=__vsadu4(src[4*i+0],k0)+__vsadu4(src[4*i+1],k1); } } if(s) a*=2; else { const TR ea=trb(P,qa,1),eb=trb(P,qb,1);
-                    #pragma unroll
-                    for(int i=0;i<4;i++){ uint2 u,w; u32 k0,k1; trl(P,ea,i,u,w); tal(qa.x,u,w,k0,k1); if(two){ u32 l0,l1; trl(P,eb,i,u,w); tal(qb.x,u,w,l0,l1); k0=avg4(k0,l0); k1=avg4(k1,l1); } a+=__vsadu4(src[4*i+2],k0)+__vsadu4(src[4*i+3],k1); } } } sc8[c][cy*8+cx]=a; }
-        SYNC;
-        const int e=s>1?1<<s:0; if(e){ for(int i=t;i<nc*8*n;i+=T){ const int k=i%(8*n); u32*q=&sc8[i/(8*n)][(k>>(3-s))*8+(k&(n-1))*e]; u32 a=q[0]+q[1]+q[2]+q[3]; if(s==3) a+=q[4]+q[5]+q[6]+q[7]; q[0]=a; } SYNC; }
-        for(int i=t;i<nc*nb;i+=T){ int c=i/nb,b=i%nb,bx=(b%n)<<s,by=(b/n)<<s; u32 a=0; const u32*q=&sc8[c][by*8+bx]; if(e) for(int v=0;v<e;v++) a+=q[v*8]; else if(s) a=q[0]+q[1]+q[8]+q[9]; else a=q[0]; MV v=cv[i],p=prd[b]; int d=(v.x!=p.x||v.y!=p.y)?3+mvlen((v.x-p.x)>>1)+mvlen((v.y-p.y)>>1):0; cst[i]=(int)a+(int)(P.lamSad*d); }
-        SYNC;
-        if(t<nb){ if(bt==2) dg[t]=(u8)((cst[2*nb+t]<cst[nb+t])|(cst[3*nb+t]<cst[t])<<1); int bk=cost[t]; MV bv=cur[t]; for(int c=0;c<nc;c++){ int k=cst[c*nb+t]; if(k<bk&&cv[c*nb+t].x!=-32768){ bk=k; bv=cv[c*nb+t]; } } cost[t]=bk; cur[t]=bv; }
-        SYNC; }
-    if(t<nb) out[P.fofs[s]+((SYy>>s)+t/n)*gw+(SX>>s)+t%n]=cur[t];
-}
+extern "C" __global__ void __launch_bounds__(256,4) k_refine0(FP P,int pass,int gated){ refine<0,false>(P,pass,gated); }
+extern "C" __global__ void __launch_bounds__(256,4) k_refine1(FP P,int pass,int gated){ refine<1,false>(P,pass,gated); }
+extern "C" __global__ void __launch_bounds__(256,4) k_refine2(FP P,int pass,int gated){ refine<2,false>(P,pass,gated); }
+extern "C" __global__ void __launch_bounds__(256,4) k_refine3(FP P,int pass,int gated){ refine<3,false>(P,pass,gated); }
+extern "C" __global__ void __launch_bounds__(256,4) k_refineq0(FP P,int pass,int gated){ refine<0,true>(P,pass,gated); }
+extern "C" __global__ void __launch_bounds__(256,4) k_refineq1(FP P,int pass,int gated){ refine<1,true>(P,pass,gated); }
+extern "C" __global__ void __launch_bounds__(256,4) k_refineq2(FP P,int pass,int gated){ refine<2,true>(P,pass,gated); }
+extern "C" __global__ void __launch_bounds__(256,4) k_refineq3(FP P,int pass,int gated){ refine<3,true>(P,pass,gated); }
 
 extern "C" __global__ void k_stat(FP P,int*o){ // motion-compensated residual energy per 16x16 (source vs source)
     int g=blockIdx.x,t=threadIdx.x,gw=P.WA/16,x=g%gw,y=g/gw; __shared__ int a[1]; if(!t) a[0]=0; SYNC; MV v=P.mvA[0][P.fofs[1]+g]; MV va,vb; const bool two=P.tfq&&qpair(v,va,vb); int e=0;
