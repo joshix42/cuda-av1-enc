@@ -4,7 +4,7 @@
 
 The graphics card does the motion search, block decisions, transforms, reconstruction and filters. The processor writes the final bitstream.
 
-**State: experimental.** It has only ever run on one card, a GTX 1650 laptop GPU, on Windows 11. The code compiles for GTX 900 to RTX 50 cards; reports from other cards are very welcome. Most of the code was written with an AI assistant (Claude) and checked by measurement: every stream in the test suite is decoded with dav1d and must match the encoder's own picture bit for bit.
+**State: experimental.** It is developed and tested on one card, a GTX 1650 laptop GPU, on Windows 11. One user has reported it working on a GTX 1080 Ti under Linux with small changes. The code compiles for GTX 900 to RTX 50 cards; reports from other cards are very welcome. Most of the code was written with an AI assistant (Claude) and checked by measurement: every stream in the test suite is decoded with dav1d and must match the encoder's own picture bit for bit.
 
 ## Use
 
@@ -15,34 +15,38 @@ The graphics card does the motion search, block decisions, transforms, reconstru
 
 | Option | Meaning |
 |---|---|
-| `--preset fast\|medium\|best` | speed against file size, default `best` |
+| `--preset fast\|medium\|best\|slow` | speed against file size, default `best` |
 | `-q 1..255` | constant quality, lower is better, default 120 |
 | `--bitrate KBPS` | average bitrate instead of `-q` |
 | `--maxrate KBPS`, `--bufsize KBIT` | peak bitrate, with `-q` or `--bitrate` |
 | `--keyint N` | most frames between key frames, default about 10 s |
+| `--keepgrain 1` | keep film grain; use a `-q` about 30 higher for the same file size |
 | `--mastering`, `--cll`, `--color` | HDR10 data and colour tags |
 
 `cuav1enc --help` lists the rest. The first run compiles the kernels for your card, which takes about a minute per bit depth. The result is stored in `src`, or in `%LOCALAPPDATA%\cuav1enc` when that folder cannot be written to.
 
 ## What the presets do differently
 
-All three search motion with two reference frames in groups of 16 frames, use blocks from 8x8 to 64x64, filter noise out of the frames that others build on, and apply deblocking and CDEF. They differ in how much they try. In a group of 16, 8 frames are never used as a reference; mistakes there cost least, so most savings are made there.
+All four search motion with two reference frames in groups of 16 frames, use blocks from 8x8 to 64x64, filter noise out of the frames that others build on, and apply deblocking and CDEF. They differ in how much they try. In a group of 16, 8 frames are never used as a reference; mistakes there cost least, so most savings are made there.
 
-| | fast | medium | best |
-|---|---|---|---|
-| Precision for 8-bit video | 8 bits | 8 bits | 10 bits |
-| Noise filter: neighbour frames used | 3 on each side | 5 on each side | 7 on each side, and 1 for the middle frame of a group |
-| Motion search of the noise filter | CUDA | CUDA | the card's video chip, or CUDA if it has none |
-| Second motion refinement pass | in 4 of 16 frames | in 4 of 16 frames | in 8 of 16 frames |
-| Joint search in both references | 1 pass | 2 passes | 2 passes |
-| Block choice in unreferenced frames | quick estimate, no 8x8 blocks | full | full |
-| Rectangular blocks | no | no | key frames and the 2 most important frames of a group |
-| Predicting blocks from their own frame, outside key frames | in 2 of 16 frames | in 4 of 16 frames | in 8 of 16 frames |
-| Coding variants priced exactly, per block | 1 or 2, key frames 3 | 1 or 2, key frames 3 | 4 in key frames and the 4 most important of a group, 2 or 1 in the others, after ranking by estimated cost |
-| Global motion (camera pans and zooms) | no | no | from about 720p up |
-| Loop restoration filter | no | no | in the 4 most important frames of a group, and key frames |
+| | fast | medium | best | slow |
+|---|---|---|---|---|
+| Precision for 8-bit video | 8 bits | 8 bits | 10 bits | 10 bits |
+| Noise filter: neighbour frames used | 3 on each side | 5 on each side | 7 on each side, and 1 for the middle frame of a group | as best |
+| Motion search of the noise filter | CUDA | CUDA | the card's video chip, or CUDA if it has none | as best |
+| Second motion refinement pass | in 4 of 16 frames | in 4 of 16 frames | in 4 of 16 frames | in 4 of 16 frames |
+| Refining both motion vectors of a block together | 1 pass | 2 passes | 1 pass | 2 passes |
+| Joining neighbouring blocks: passes over all blocks at once, before a last one in order | 2 | 2 | 2 | 3 |
+| Block choice in unreferenced frames | quick estimate, no 8x8 blocks | full | full | full |
+| Rectangular blocks | no | no | key frames and the 2 most important frames of a group | all frames |
+| Predicting blocks from their own frame, outside key frames | in 2 of 16 frames | in 4 of 16 frames | in 8 of 16 frames | in 8 of 16 frames, also 64x64 blocks |
+| Coding variants priced exactly, per block | 1 or 2, key frames 3 | 1 or 2, key frames 3 | 4 in key frames and the 4 most important of a group, 1 in the others, after ranking by estimated cost | as best, with more transform types |
+| Global motion (camera pans and zooms) | no | no | from about 720p up | from about 720p up |
+| Loop restoration filter | no | no | in the 4 most important frames of a group, and key frames | as best |
 
 `cuav1enc` uses `best` unless told otherwise.
+
+`--keepgrain 1` works with every preset. It turns off the noise filter, CDEF and loop restoration, spreads quality evenly over the frames and keeps small coefficients. On two clips with added grain, `best` kept 74 % of the grain instead of 53 % at the same file size; luma PSNR fell by about 0.7 dB. The settings came from a user (issue 1).
 
 ## How it compares
 
@@ -50,13 +54,16 @@ GTX 1650 laptop GPU at stock clocks, Core i7-10870H, SVT-AV1 4.3.0. Bitrate need
 
 | Preset | 1080p speed, two clips | against SVT preset 8 | against SVT preset 6 |
 |---|---|---|---|
-| fast | 133 / 165 fps | -3.6 / -1.2 % | +18.7 / +23.4 % |
-| medium | 112 / 139 fps | -7.8 / -4.2 % | +13.5 / +19.7 % |
-| best | 75 / 95 fps | -20.3 / -18.4 % | -4.0 / -0.4 % |
+| fast | 109 / 131 fps | -11.9 / -10.2 % | +8.4 / +12.0 % |
+| medium | 86 / 106 fps | -15.7 / -13.4 % | +3.7 / +8.1 % |
+| best | 70 / 88 fps | -26.2 / -25.7 % | -11.5 / -10.5 % |
+| slow | 58 / 71 fps | -28.3 / -27.4 % | -14.2 / -12.8 % |
 
-`best` codes 8-bit video with 10 bits. The SVT-AV1 runs were 8-bit and would gain from 10 bits too, so that row flatters this encoder.
+`best` and `slow` code 8-bit video with 10 bits. The SVT-AV1 runs were 8-bit and would gain from 10 bits too, so those rows flatter this encoder. 
 
-4096x2160, 8-bit, one clip: fast 40, medium 37, best 24 fps. That is about the 1080p speed per pixel; the graphics card is busy all the time. Video memory: 0.6 GB at 1080p (`best` 0.9 GB); about 2 GB in 4K, `best` 3.3 GB. A 2 GB card is too small for 4K.
+SVT-AV1's slower presets still do better. With 10 bits on both sides, five 1080p clips, luma PSNR / SSIM / VMAF: `slow` files are 0.6 / 9.5 / 18 % larger than those of preset 4 and 19 / 17 / 38 % larger than those of preset 2. On this processor, preset 4 runs at about 11 to 17 fps and preset 2 at about 3 to 4.
+
+4096x2160, 8-bit, one clip: fast 31, medium 27, best 20, slow 17 fps. That is about the 1080p speed per pixel; the graphics card is busy all the time. Video memory: 0.6 GB at 1080p (`best` and `slow` 0.9 GB); about 2 GB in 4K, `best` and `slow` 3.4 GB. A 2 GB card is too small for 4K.
 
 ## Limits
 
@@ -65,6 +72,8 @@ GTX 1650 laptop GPU at stock clocks, Core i7-10870H, SVT-AV1 4.3.0. Bitrate need
 - No low-delay mode for live streaming.
 - The encoder works at a constant frame rate. `ffcuav1.cmd` evens out phone, screen and browser recordings by repeating or dropping frames, so picture and sound stay together (within 27 ms in six generated test clips). Recordings that claim an implausible rate, such as 1000 fps, are encoded at 60 fps or more.
 - Files can differ between cards: `best` uses the video chip for part of its noise filter.
+- `--bitrate` can overshoot by far on clips of a second or two. With `--keepgrain 1` it is less exact (11 % over on one clip of 120 frames).
+- With NVIDIA driver 580, the search on the video chip does not start, because this program asks for a newer interface than that driver has. CUDA does the search instead.
 - Use stock clocks. With overclocked video memory that was stable in games, about 1 in 20 long runs wrote a slightly different file.
 
 ## Build

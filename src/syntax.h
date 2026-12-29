@@ -151,7 +151,7 @@ static void frameHdr(BitW&w,const FrameHdr&h){
 }
 
 // symbol index of each transform type in the sets used here: inter 16-type, inter 12-type, intra 7-type, intra 5-type
-static const uint8_t TXI16[10]={7,8,9,12,10,11,13,14,15,0},TXI12[10]={3,4,5,8,6,7,9,10,11,0},TXI7[10]={1,5,6,4,0,0,0,0,0,0},TXI5[10]={1,3,4,2,0,0,0,0,0,0};
+static const uint8_t TXI16[16]={7,8,9,12,10,11,13,14,15,0,1,2,3,4,5,6},TXI12[16]={3,4,5,8,6,7,9,10,11,0,1,2},TXI7[16]={1,5,6,4,0,0,0,0,0,0,2,3},TXI5[10]={1,3,4,2,0,0,0,0,0,0};
 struct Scan { int16_t s[4][4][1024]; Scan(){ for(int a=0;a<4;a++)for(int b=0;b<4;b++){ int W=4<<a,H=4<<b,i=0; for(int d=0;d<W+H-1;d++){ int lo=max(0,d-(W-1)),hi=min(d,H-1); if(W==H?(d&1):H>W) for(int r=lo;r<=hi;r++) s[a][b][i++]=(int16_t)(r*W+d-r); else for(int r=hi;r>=lo;r--) s[a][b][i++]=(int16_t)(r*W+d-r);} } } }; // [log2 w-2][log2 h-2]
 static const Scan g_scan;
 struct NzOff { int8_t o[4][4][3][1024]; NzOff(){ for(int a=0;a<4;a++)for(int b=0;b<4;b++)for(int k=0;k<3;k++){ int W=4<<a,H=4<<b; for(int r=0;r<H;r++)for(int c=0;c<W;c++) o[a][b][k][r*W+c]=(int8_t)(k==1&&r<2?11:k==2&&c<2?16:r+c<2?1:r+c<4?6:21); o[a][b][k][0]=0; } } }; // third index: 0 square, 1 tall, 2 wide transform
@@ -176,25 +176,27 @@ struct TileEnc {
     void golomb(int v){ uint32_t x=v+1; int L=msb(x)+1; lit(0,L-1); lit(x,L); }
 
     // returns entropy context byte. tw,th: log2 of transform width,height minus 2
+    int coefTy=0; // transform type of the plane being written
     int coefs(const int16_t*q,int eob,int tw,int th,int pt,int skctx,int dcctx,const Blk&b){
         int t=(tw+th+1)/2; cat=pt?C_CEOB:C_YEOB; sym(eob==0,c.txb_skip[t][skctx],2); if(!eob) return 0;
         if(!pt){ cat=C_TXT;
             if(b.ref!=REF_INTRA){ int lo=min(tw,th),hi=max(tw,th); if(hi==3) sym(1,c.inter_tx[3][lo],2); else if(lo==2) sym(TXI12[b.txt],c.inter_tx[2][2],12); else if(hi<3) sym(TXI16[b.txt],c.inter_tx[1][lo],16); }
-            else { if(t==1) sym(TXI7[b.txt],c.intra_tx[1][1][b.ymode],7); else if(t==2) sym(TXI5[b.txt],c.intra_tx[2][2][b.ymode],5); }
+            else if(max(tw,th)<3){ const int t=min(tw,th); if(t==1) sym(TXI7[b.txt],c.intra_tx[1][1][b.ymode],7); else if(t==2) sym(TXI5[b.txt],c.intra_tx[2][2][b.ymode],5); }
         }
-        cat=pt?C_CEOB:C_YEOB; int kw=min(tw,3),kh=min(th,3),bwl=kw+2,w=1<<bwl,h=4<<kh, ms=kw+kh, ptk,ex=0; if(eob<3) ptk=eob; else { int m=msb(eob-1); ex=eob-1-(1<<m); ptk=m+2; }
-        Cdf*ec= ms==0?c.e16[pt][0]:ms==1?c.e32[pt][0]:ms==2?c.e64[pt][0]:ms==3?c.e128[pt][0]:ms==4?c.e256[pt][0]:ms==5?c.e512[pt][0]:c.e1024[pt][0];
+        const int cls=coefTy<10?0:(coefTy&1)+1; cat=pt?C_CEOB:C_YEOB; int kw=min(tw,3),kh=min(th,3),bwl=kw+2,w=1<<bwl,h=4<<kh, ms=kw+kh, ptk,ex=0; if(eob<3) ptk=eob; else { int m=msb(eob-1); ex=eob-1-(1<<m); ptk=m+2; }
+        Cdf*ec= ms==0?c.e16[pt][cls>0]:ms==1?c.e32[pt][cls>0]:ms==2?c.e64[pt][cls>0]:ms==3?c.e128[pt][cls>0]:ms==4?c.e256[pt][cls>0]:ms==5?c.e512[pt][0]:c.e1024[pt][0];
         sym(ptk-1,ec,ms+5);
         if(ptk>2){ int n=ptk-3; sym(ex>>n&1,c.eob_extra[t][pt][n],2); if(n) lit(ex&((1<<n)-1),n); }
-        const int16_t*sc=g_scan.s[kw][kh]; const int8_t*nz=g_nz.o[kw][kh][tw==th?0:tw<th?1:2]; int st=w+4; 
+        const int16_t*sc=g_scan.s[kw][kh]; int16_t sc1[256]; if(cls){ for(int i=0;i<w*h;i++) sc1[i]=(int16_t)(cls==1?i:(i%h)*w+i/h); sc=sc1; } const int8_t*nz=g_nz.o[kw][kh][tw==th?0:tw<th?1:2]; int st=w+4; 
         memset(levels,0,st*(h+4)+8);
         for(int i=0;i<eob;i++){ int p=sc[i],v=abs(q[p]); levels[p+(p>>bwl)*4]=(uint8_t)min(v,127); }
         int cul=0,tb=min(t,3);
         for(int i=eob-1;i>=0;i--){
             cat=pt?C_CCOEF:C_YBASE; int p=sc[i],r=p>>bwl,cl=p&(w-1); const uint8_t*L=levels+p+r*4; int lv=abs(q[p]); cul+=lv;
             if(i==eob-1){ int cx=i==0?0:i<=(w*h)/8?1:i<=(w*h)/4?2:3; sym(min(lv,3)-1,c.base_eob[t][pt][cx],3); }
+            else if(cls){ const int m=min<int>(L[1],3)+min<int>(L[st],3)+(cls==1?min<int>(L[2*st],3)+min<int>(L[3*st],3)+min<int>(L[4*st],3):min<int>(L[2],3)+min<int>(L[3],3)+min<int>(L[4],3)); sym(min(lv,3),c.base[t][pt][min((m+1)>>1,4)+26+5*min(cls==1?r:cl,2)],4); }
             else { int cx=0; if(p){ int m=min<int>(L[1],3)+min<int>(L[st],3)+min<int>(L[st+1],3)+min<int>(L[2],3)+min<int>(L[2*st],3); cx=min((m+1)>>1,4)+nz[p]; } sym(min(lv,3),c.base[t][pt][cx],4); }
-            if(lv>2){ if(!pt) cat=C_YHIGH; int m=min((L[1]+L[st]+L[st+1]+1)>>1,6); if(p) m+=(r<2&&cl<2)?7:14; int br=lv-3; Cdf*bc=c.br[tb][pt][m]; for(int k=0;k<12;k+=3){ int s=min(br-k,3); sym(s,bc,4); if(s<3) break; } }
+            if(lv>2){ if(!pt) cat=C_YHIGH; int m=min((L[1]+L[st]+(!cls?L[st+1]:cls==1?L[2*st]:L[2])+1)>>1,6); if(p) m+=(cls?(cls==1?r:cl)==0:r<2&&cl<2)?7:14; int br=lv-3; Cdf*bc=c.br[tb][pt][m]; for(int k=0;k<12;k+=3){ int s=min(br-k,3); sym(s,bc,4); if(s<3) break; } }
         }
         for(int i=0;i<eob;i++){ int v=q[sc[i]]; if(!v) continue; if(!pt) cat=C_YSIGN; if(i==0) sym(v<0,c.dc_sign[pt][dcctx],2); else lit(v<0,1); if(abs(v)>14) golomb(abs(v)-15); }
         cul=min(cul,63); if(q[0]<0) cul|=64; else if(q[0]>0) cul+=128; return cul;
@@ -202,7 +204,7 @@ struct TileEnc {
     void plane(const Blk&b,int x4,int y4,int nw4,int nh4,int tw,int th,int pl,const int16_t*q,int eob){ // x4,y4: position in 4-sample units of the plane
         uint8_t*A=&aE[pl][x4],*L=&lE[pl][y4&(pl?7:15)]; int mw=pl?miC/2:miC,mh=pl?(miR+1)/2:miR; int nw=min(nw4,mw-x4),nh=min(nh4,mh-y4);
         static const int sg[4]={0,-1,1,0}; int top=0,left=0,dc=0; for(int i=0;i<nw;i++){ top|=A[i]; dc+=sg[A[i]>>6]; } for(int i=0;i<nh;i++){ left|=L[i]; dc+=sg[L[i]>>6]; }
-        int sk=pl?7+(top!=0)+(left!=0):0; int v=coefs(q,eob,tw,th,pl?1:0,sk,dc>0?2:dc<0?1:0,b);
+        int sk=pl?7+(top!=0)+(left!=0):0; coefTy=pl&&b.ref==REF_INTRA?0:b.txt; int v=coefs(q,eob,tw,th,pl?1:0,sk,dc>0?2:dc<0?1:0,b);
         memset(A,v,nw4); memset(L,v,min(nh4,(pl?8:16)));
     }
 
@@ -267,13 +269,23 @@ struct TileEnc {
     int drlCtx(int i){ return st[i].w>=640?(st[i+1].w>=640?0:1):(st[i+1].w<640?2:0); }
     static int mvCompBits(int d){ if(!d) return 0; int m=abs(d)-1,cl=m<16?0:msb(m>>3); return 4+2*cl; }
     static int mvBits(MV v,MV p){ return 1+mvCompBits(v.y-p.y)+mvCompBits(v.x-p.x); }
-    void mvComp(int d,NmvComp&m){
+    // Everything that signals motion is written through a functor, so that the same code can also add up what the symbols would cost.
+    template<class S> void mvComp(int d,NmvComp&m,S&&sy){
         int s=d<0,mag=abs(d)-1,cl=mag<16?0:msb(mag>>3); int off=mag-(cl?(2<<(cl+2)):0); // class base = CLASS0_SIZE<<(c+2)
-        sym(s,m.sign,2); sym(cl,m.classes,11); int in=off>>3,fr=off>>1&3;
-        if(!cl) sym(in,m.class0,2); else for(int i=0;i<cl;i++) sym(in>>i&1,m.bits[i],2);
-        sym(fr,cl?m.fp:m.class0_fp[in],4);
+        sy(s,m.sign,2); sy(cl,m.classes,11); int in=off>>3,fr=off>>1&3;
+        if(!cl) sy(in,m.class0,2); else for(int i=0;i<cl;i++) sy(in>>i&1,m.bits[i],2);
+        sy(fr,cl?m.fp:m.class0_fp[in],4);
     }
-    void writeMv(MV v,MV p){ int oc=cat; cat=C_MV; int dy=v.y-p.y,dx=v.x-p.x; sym((dy?2:0)|(dx?1:0),c.mv.joints,4); if(dy) mvComp(dy,c.mv.c[0]); if(dx) mvComp(dx,c.mv.c[1]); cat=oc; }
+    template<class S> void writeMv(MV v,MV p,S&&sy){ int oc=cat; cat=C_MV; int dy=v.y-p.y,dx=v.x-p.x; sy((dy?2:0)|(dx?1:0),c.mv.joints,4); if(dy) mvComp(dy,c.mv.c[0],sy); if(dx) mvComp(dx,c.mv.c[1],sy); cat=oc; }
+    template<class S> void drlNew(int idx,S&&sy){ for(int i=0;i<2;i++) if(nst>i+1){ sy(idx!=i,c.drl[drlCtx(i)],2); if(idx==i) break; } }
+    template<class S> void drlNear(int idx,S&&sy){ for(int i=1;i<3;i++) if(nst>i+1){ sy(idx!=i,c.drl[drlCtx(i)],2); if(idx==i) break; } }
+    template<class S> void motion1(int mode,int idx,MV v,S&&sy){ // 0 nearest, 1 near, 2 global, 3 new
+        sy(mode!=3,c.newmv[modeCtx&7],2); if(mode!=3){ sy(mode!=2,c.zeromv[0],2); if(mode!=2) sy(mode!=0,c.refmv[modeCtx>>4&15],2); }
+        if(mode==3){ drlNew(idx,sy); writeMv(v,st[idx].a,sy); } if(mode==1) drlNear(idx,sy); }
+    template<class S> void motion2(int mode,int idx,int cx,MV a,MV d,S&&sy){ // 0 NEAREST_NEAREST 1 NEAR_NEAR 2 NEAREST_NEW 3 NEW_NEAREST 4 NEAR_NEW 5 NEW_NEAR 6 GLOBAL 7 NEW_NEW
+        sy(mode,c.cmode[cx],8); if(mode==7) drlNew(idx,sy); if(mode==1||mode==4||mode==5) drlNear(idx,sy);
+        if(mode==7||mode==3||mode==5) writeMv(a,st[idx].a,sy); if(mode==7||mode==2||mode==4) writeMv(d,st[idx].b,sy); }
+    struct Cost { float t=0; void operator()(int s,const Cdf*d,int N){ t+=g_l2.t[(s?d[s-1]:32768)-(s<N-1?d[s]:0)]; } };
 
     static int cmp3(int a,int b){ return a==b?1:a<b?0:2; }
     void interInfo(Mi&m,int r,int col,int bw4,int bh4){
@@ -296,29 +308,16 @@ struct TileEnc {
         } else { int b0=m.rf[0]>=5; sym(b0,c.sref[cmp3(fwd,bw)][0],2); if(b0){ sym(0,c.sref[cB][1],2); sym(0,c.sref[cA][5],2); } else { sym(0,c.sref[cLL][2],2); sym(0,c.sref[cL][3],2); } }
         mvStack(r,col,bw4,bh4,m.rf); cat=C_MODE;
         if(m.rf[1]<=0){
-            MV v=b.ref==REF_L1?b.mv1:b.mv0; int nw=modeCtx&7,zc=0,rx=modeCtx>>4&15; m.b.mv0=v; m.b.mv1=MV{0,0};
-            int mode=-1,idx=0; // 0 nearest,1 near,2 global,3 new
-            const bool gl=b.ymode==1; if(gl) mode=2; else if(v==st[0].a) mode=0; else { for(int i=1;i<max(2,min(nst,4));i++) if(v==st[i].a){ mode=1; idx=i; break; } if(mode<0&&v==MV{0,0}&&!gOn(m.rf[0])) mode=2; }
-            if(mode<0){ mode=3; int best=1<<30; for(int i=0;i<max(1,min(nst,3));i++){ int k=mvBits(v,st[i].a)+i; if(k<best){ best=k; idx=i; } } }
-            sym(mode!=3,c.newmv[nw],2);
-            if(mode!=3){ sym(mode!=2,c.zeromv[zc],2); if(mode!=2) sym(mode!=0,c.refmv[rx],2); }
-            if(mode==3){ for(int i=0;i<2;i++) if(nst>i+1){ sym(idx!=i,c.drl[drlCtx(i)],2); if(idx==i) break; } writeMv(v,st[idx].a); }
-            if(mode==1){ for(int i=1;i<3;i++) if(nst>i+1){ sym(idx!=i,c.drl[drlCtx(i)],2); if(idx==i) break; } }
-            m.newmv=mode==3; m.glob=mode==2;
+            MV v=b.ref==REF_L1?b.mv1:b.mv0; m.b.mv0=v; m.b.mv1=MV{0,0};
+            int mode=-1,idx=0; float best=1e30f; auto tryM=[&](int md,int i){ Cost k; motion1(md,i,v,k); if(k.t<best){ best=k.t; mode=md; idx=i; } };
+            if(b.ymode==1) mode=2; else { if(v==st[0].a) tryM(0,0); for(int i=1;i<max(2,min(nst,4));i++) if(v==st[i].a) tryM(1,i); if(v==MV{0,0}&&!gOn(m.rf[0])) tryM(2,0); for(int i=0;i<max(1,min(nst,3));i++) tryM(3,i); }
+            motion1(mode,idx,v,[&](int s,Cdf*d,int N){ sym(s,d,N); }); m.newmv=mode==3; m.glob=mode==2;
         } else {
             static const uint8_t mp[3][5]={{0,1,1,1,1},{1,2,3,4,4},{4,4,5,6,7}}; int cx=mp[(modeCtx>>4&15)>>1][min(modeCtx&7,4)]; MV a=b.mv0,d=b.mv1;
-            // compound modes: 0 NEAREST_NEAREST 1 NEAR_NEAR 2 NEAREST_NEW 3 NEW_NEAREST 4 NEAR_NEW 5 NEW_NEAR 6 GLOBAL 7 NEW_NEW
-            int mode=-1,idx=0,best=1<<30; auto tryM=[&](int md,int i,int bits){ if(bits<best){ best=bits; mode=md; idx=i; } };
-            const bool gl=b.ymode==1; bool z=a==MV{0,0}&&d==MV{0,0}&&!gm[0].on&&!gm[1].on;
-            if(a==st[0].a&&d==st[0].b) tryM(0,0,1);
-            for(int i=1;i<max(2,min(nst,4));i++){ bool x=a==st[i].a,y=d==st[i].b; if(x&&y) tryM(1,i,2+i); if(x) tryM(4,i,4+i+mvBits(d,st[i].b)); if(y) tryM(5,i,4+i+mvBits(a,st[i].a)); }
-            if(z) tryM(6,0,5); if(a==st[0].a) tryM(2,0,3+mvBits(d,st[0].b)); if(d==st[0].b) tryM(3,0,3+mvBits(a,st[0].a));
-            for(int i=0;i<max(1,min(nst,3));i++) tryM(7,i,2+i+mvBits(a,st[i].a)+mvBits(d,st[i].b));
-            if(gl){ mode=6; idx=0; } m.glob=mode==6;
-            sym(mode,c.cmode[cx],8);
-            if(mode==7) for(int i=0;i<2;i++) if(nst>i+1){ sym(idx!=i,c.drl[drlCtx(i)],2); if(idx==i) break; }
-            if(mode==1||mode==4||mode==5) for(int i=1;i<3;i++) if(nst>i+1){ sym(idx!=i,c.drl[drlCtx(i)],2); if(idx==i) break; }
-            if(mode==7||mode==3||mode==5) writeMv(a,st[idx].a); if(mode==7||mode==2||mode==4) writeMv(d,st[idx].b);
+            int mode=-1,idx=0; float best=1e30f; auto tryM=[&](int md,int i){ Cost k; motion2(md,i,cx,a,d,k); if(k.t<best){ best=k.t; mode=md; idx=i; } };
+            if(b.ymode==1) mode=6; else { if(a==st[0].a&&d==st[0].b) tryM(0,0); for(int i=1;i<max(2,min(nst,4));i++){ const bool x=a==st[i].a,y=d==st[i].b; if(x&&y) tryM(1,i); if(x) tryM(4,i); if(y) tryM(5,i); }
+                if(a==MV{0,0}&&d==MV{0,0}&&!gm[0].on&&!gm[1].on) tryM(6,0); if(a==st[0].a) tryM(2,0); if(d==st[0].b) tryM(3,0); for(int i=0;i<max(1,min(nst,3));i++) tryM(7,i); }
+            m.glob=mode==6; motion2(mode,idx,cx,a,d,[&](int s,Cdf*q,int N){ sym(s,q,N); });
             m.newmv=mode==7||mode==2||mode==3||mode==4||mode==5;
         }
     }
@@ -336,11 +335,12 @@ struct TileEnc {
         if(!key&&!m.skm){ int cx; if(A&&L){ int a=A->rf[0]<=0,l=L->rf[0]<=0; cx=a&&l?3:a||l; } else if(A||L) cx=2*((A?A:L)->rf[0]<=0); else cx=0; sym(!intra,c.is_inter[cx],2); }
         if(intra){
             static const uint8_t mc[13]={0,1,2,3,4,4,4,4,3,0,1,2,0};
-            cat=C_IMODE; if(key) sym(b.ymode,c.kf_y[A?mc[A->pmode]:0][L?mc[L->pmode]:0],13); else sym(b.ymode,c.y_mode[min(s+1,3)],13);
+            cat=C_IMODE; if(key) sym(b.ymode,c.kf_y[A?mc[A->pmode]:0][L?mc[L->pmode]:0],13); else sym(b.ymode,c.y_mode[min(min(sw,sh)+1,3)],13);
             if(b.ymode&&b.ymode<9) sym(3+b.ang,c.angle[b.ymode-1],7);
-            cat=C_UVMODE; int cfl=s<=2; sym(b.uvmode,c.uv_mode[cfl][b.ymode],13+cfl);
+            cat=C_UVMODE; int cfl=max(sw,sh)<=2; sym(b.uvmode,c.uv_mode[cfl][b.ymode],13+cfl);
             if(b.uvmode==13){ int au=b.cflU,av=b.cflV; auto sg=[](int a){ return a==0?0:a<0?1:2; }; int js=sg(au)*3+sg(av)-1; sym(js,c.cfl_sign,8);
                 if(au) sym(abs(au)-1,c.cfl_alpha[sg(au)*3+sg(av)-3],16); if(av) sym(abs(av)-1,c.cfl_alpha[sg(av)*3+sg(au)-3],16); }
+            if(b.uvmode&&b.uvmode<9) sym(3+(b.uvmode==b.ymode?b.ang:0),c.angle[b.uvmode-1],7);
             m.b.mv0=m.b.mv1=MV{0,0};
         } else if(!m.skm) interInfo(m,r,col,bw4,bh4);
         for(int y=y8;y<min(y8+nh8,H8);y++) for(int x=x8;x<min(x8+nw8,W8);x++) mi[y*W8+x]=m;
