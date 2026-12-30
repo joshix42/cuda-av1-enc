@@ -25,6 +25,12 @@ The graphics card does the motion search, block decisions, transforms, reconstru
 
 `cuav1enc --help` lists the rest. The first run compiles the kernels for your card, which takes about a minute per bit depth. The result is stored in `src`, or in `%LOCALAPPDATA%\cuav1enc` when that folder cannot be written to.
 
+### Speedups in this branch
+
+About 15 % faster than v0.3.0 on a GTX 1080 Ti, with the same output. [SPEEDUPS.md](SPEEDUPS.md) lists what was changed in which stage. Four frames are in flight by default; `--lanes 2` needs about 150 MB less video memory.
+
+Co-authors of this section and the speedups: Joshix42 & Claude
+
 ## What the presets do differently
 
 All four search motion with two reference frames in groups of 16 frames, use blocks from 8x8 to 64x64, filter noise out of the frames that others build on, and apply deblocking and CDEF. They differ in how much they try. In a group of 16, 8 frames are never used as a reference; mistakes there cost least, so most savings are made there.
