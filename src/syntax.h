@@ -162,7 +162,7 @@ static MV gmvAt(const Gm&g,int x,int y,int w,int h){ if(!g.on) return MV{0,0}; x
 struct Cand { MV a,b; int w; };
 
 struct TileEnc {
-    int W8,H8,miR,miC; bool key,compound; bool dq=false,skipMode=false; int8_t bias[8]={}; size_t nSkm=0; /* bias: reference lies in the future */ int curQ=0; bool needDq=false; const uint8_t*sbQ=0; const Blk* blk; const int16_t* coef; // coef: luma area then chroma U,V
+    int W8,H8,miR,miC; bool key,compound; bool dq=false,skipMode=false; int8_t bias[8]={}; size_t nSkm=0; /* bias: reference lies in the future */ int curQ=0; bool needDq=false; const uint8_t*sbQ=0; int cdBits=0; const uint8_t*cdIdx=0; bool needCd=false; /* CDEF strength of each superblock */ const Blk* blk; const int16_t* coef; // coef: luma area then chroma U,V
     std::vector<Mi> mi; std::vector<uint8_t> aP,aE[3]; uint8_t lP[8],lE[3][16]; Ctx c; RangeEnc e;
     int sbW; size_t offU,offV; uint8_t levels[(32+4)*(32+5)+16];
     BitLog*bl=0; int cat=0; // bl: optional bit accounting
@@ -329,7 +329,7 @@ struct TileEnc {
         const Mi*A=r?&at(r-1,col):0,*L=col?&at(r,col-1):0; int skip=!(b.eob[0]|b.eob[1]|b.eob[2]); m.b.skip=(uint8_t)skip;
         m.skm=0; if(skipMode){ if(skip&&b.ref==REF_BI&&b.ymode!=1){ mvStack(r,col,bw4,bh4,m.rf); m.skm=b.mv0==st[0].a&&b.mv1==st[0].b; nSkm+=m.skm; } sym(m.skm,c.skm[(A?A->skm:0)+(L?L->skm:0)],2); }
         if(!m.skm) sym(skip,c.skip[(A?A->b.skip:0)+(L?L->b.skip:0)],2);
-        // cdef: one strength set, zero literal bits
+        if(needCd&&!skip){ needCd=false; cat=C_HDR; lit(cdIdx[(r>>4)*sbW+(col>>4)],cdBits); } // CDEF strength, with the first block of the superblock that is not empty
         if(needDq){ needDq=false; if(!(sw==3&&sh==3&&skip)){ cat=C_HDR; int d=((int)sbQ[(r>>4)*sbW+(col>>4)]-curQ)/4,a=abs(d); sym(min(a,3),c.dq,4); if(a>2){ int v=a-1,n=msb(v); lit(n-1,3); lit(v-(1<<n),n); } if(a) lit(d<0,1); curQ+=d*4; } }
         bool intra=b.ref==REF_INTRA; cat=C_REF;
         if(!key&&!m.skm){ int cx; if(A&&L){ int a=A->rf[0]<=0,l=L->rf[0]<=0; cx=a&&l?3:a||l; } else if(A||L) cx=2*((A?A:L)->rf[0]<=0); else cx=0; sym(!intra,c.is_inter[cx],2); }
@@ -367,7 +367,7 @@ struct TileEnc {
     void encode(std::vector<uint8_t>&out){
         for(int p=0;p<3;p++) for(int d=0;d<2;d++){ lrRef[p][d][0]=3; lrRef[p][d][1]=-7; lrRef[p][d][2]=15; }
         mi.assign((size_t)W8*H8,Mi{}); aP.assign(W8+8,0); for(int p=0;p<3;p++) aE[p].assign(2*W8+32,0); e.init();
-        for(int r=0;r<miR;r+=16){ memset(lP,0,sizeof lP); memset(lE,0,sizeof lE); for(int col=0;col<miC;col+=16){ needDq=dq; if(lru) lrUnits(r,col); part(r,col,3); } }
+        for(int r=0;r<miR;r+=16){ memset(lP,0,sizeof lP); memset(lE,0,sizeof lE); for(int col=0;col<miC;col+=16){ needDq=dq; needCd=cdBits>0; if(lru) lrUnits(r,col); part(r,col,3); } }
         e.done(out); resetCounters(c);
     }
 };

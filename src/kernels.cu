@@ -444,6 +444,9 @@ DI int satdCell(const u32*a,const u32*p){ int v[8][4],e=2; // two 16-bit lanes p
         #pragma unroll
         for(int x=0;x<4;x++){ const int lo=(short)w[x],hi=(w[x]-lo)>>16; e+=max(abs(lo),abs(hi)); } } // |lo+hi|+|lo-hi| = 2*max
     return e>>2; }
+// log2 of x >= 0.5, near enough, and an integer below 2^22 as a float. No conversion instructions: they run at a quarter of the normal rate
+DI float lg2q(float x){ return __int_as_float((__float_as_int(x)>>5)+(0x4B000000-(0x3f000000>>5)))*(1.f/262144)-32.9442259f; }
+DI float fi(int v){ return __int_as_float(v+0x4B400000)-12582912.f; }
 DI void cellCost(const u32*a,const u32*p,float iq,float lq,float&J,float&Z){ int v[8][4]; // two 16-bit lanes per value: columns x and x+4
     #pragma unroll
     for(int y=0;y<8;y++){
@@ -465,9 +468,9 @@ DI void cellCost(const u32*a,const u32*p,float iq,float lq,float&J,float&Z){ int
         #pragma unroll
         for(int x=0;x<4;x++){ const int lo=(short)w[x],hi=(w[x]-lo)>>16;
             #pragma unroll
-            for(int k=0;k<2;k++){ const float c=fabsf(__int_as_float((k?lo-hi:lo+hi)+0x4B400000)-12582912.f)*iq,e=c*c; z+=e; /* integer to float and log2 by bit tricks: the real ones are slow */ j+=c<0.6f?e:fminf(e,lq*(5.f+2.f*(__int2float_rn(__float_as_int(c*(1.f/0.6f)))*1.1920929e-7f-126.9427f))); } } }
+            for(int k=0;k<2;k++){ const float c=fabsf(__int_as_float((k?lo-hi:lo+hi)+0x4B400000)-12582912.f)*iq,e=c*c; z+=e; /* integer to float and log2 by bit tricks: the real ones are slow */ j+=c<0.6f?e:fminf(e,lq*(5.f+2.f*(lg2q(c*(1.f/0.6f))))); } } }
     J=j; Z=z; }
-DI float psi(float c,float lq){ const float e=c*c; return c<0.6f?e:fminf(e,lq*(5.f+2.f*(__int2float_rn(__float_as_int(c*(1.f/0.6f)))*1.1920929e-7f-126.9427f))); } // estimated distortion + rate of one coefficient, both in units of the squared quantiser step
+DI float psi(float c,float lq){ const float e=c*c; return c<0.6f?e:fminf(e,lq*(5.f+2.f*(lg2q(c*(1.f/0.6f))))); } // estimated distortion + rate of one coefficient, both in units of the squared quantiser step
 DI int sseCell(const u32*a,const u32*p){ int s=0;
     #pragma unroll
     for(int i=0;i<16;i++) s=(int)sq4(a[i],p[i],s);
@@ -508,10 +511,30 @@ DI void hadCell(const u32*a,const u32*p,short*o){ int v[8][4];
             for(int x=0;x<4;x++) if(!(x&h)){ const int b=w[x],c=w[x+h]; w[x]=b+c; w[x+h]=b-c; }
         #pragma unroll
         for(int x=0;x<4;x++){ const int lo=(short)w[x],hi=(w[x]-lo)>>16; o[y*8+x]=(short)((lo+hi)>>1); o[y*8+x+4]=(short)((lo-hi)>>1); } } }
-DI float psm(const FP&P,float c,float lq){ const float e=c*c; return c<0.6f?e:fminf(e,lq*(P.pa+P.pb*(__int2float_rn(__float_as_int(c*(1.f/0.6f)))*1.1920929e-7f-126.9427f))); } // as psi, prices for the choice of motion
+// The same, two results in one number: low + high*65536, so that a plain addition adds both
+DI void hadCell2(const u32*a,const u32*p,int*o){ int v[8][4];
+    #pragma unroll
+    for(int y=0;y<8;y++){
+        #pragma unroll
+        for(int x=0;x<4;x++) v[y][x]=((int)(a[2*y]>>(8*x)&255)-(int)(p[2*y]>>(8*x)&255))+(((int)(a[2*y+1]>>(8*x)&255)-(int)(p[2*y+1]>>(8*x)&255))<<16); }
+    #pragma unroll
+    for(int h=1;h<8;h*=2)
+        #pragma unroll
+        for(int y=0;y<8;y++) if(!(y&h))
+            #pragma unroll
+            for(int x=0;x<4;x++){ const int b=v[y][x],c=v[y+h][x]; v[y][x]=b+c; v[y+h][x]=b-c; }
+    #pragma unroll
+    for(int y=0;y<8;y++){ int*w=v[y];
+        #pragma unroll
+        for(int h=1;h<4;h*=2)
+            #pragma unroll
+            for(int x=0;x<4;x++) if(!(x&h)){ const int b=w[x],c=w[x+h]; w[x]=b+c; w[x+h]=b-c; }
+        #pragma unroll
+        for(int x=0;x<4;x++){ const int lo=(short)w[x],hi=(w[x]-lo)>>16; o[y*4+x]=((lo+hi)>>1)+(((lo-hi)>>1)<<16); } } }
+DI float psm(const FP&P,float c,float lq){ const float e=c*c; return c<0.6f?e:fminf(e,lq*(P.pa+P.pb*(lg2q(c*(1.f/0.6f))))); } // as psi, prices for the choice of motion
 DI void cellCostM(const FP&P,const u32*a,const u32*p,float iq,float lq,float&J){ short o[64]; hadCell(a,p,o); float j=0;
     #pragma unroll
-    for(int i=0;i<64;i++) j+=psm(P,fabsf((float)o[i])*iq*2.f,lq);
+    for(int i=0;i<64;i++) j+=psm(P,fabsf(fi(o[i]))*iq*2.f,lq);
     J=j; }
 DI int moCell(const FP&P,const u32*a,const u32*p){ if(!(P.fx&12)) return satdCell(a,p); float J,Z; if(P.fx&2048) cellCostM(P,a,p,0.125f/P.qac,P.lam/(P.qac*P.qac),J); else cellCost(a,p,0.125f/P.qac,P.lam/(P.qac*P.qac),J,Z); return (int)(J*P.qac*P.qac+.5f); }
 DI float moDist(const FP&P,float sat,float e,bool skip){ return skip&&!(P.fx&8)?e:P.fx&12?fminf(sat+P.pc0*P.lam,e):fminf(P.lamSad*P.clam*sat+5.f*P.lam,e); }
@@ -998,7 +1021,7 @@ template<int W,int H,bool IN,bool PK> DI void recon(const FP&P,int off,void*mem)
                                 for(int x=0;x<4;x++) d[x]=(int)S[(size_t)(by+y)*st+bx+x]-cp[(by+y)*CW+bx+x];
                                 const int p=d[0]+d[1],q=d[0]-d[1],r=d[2]+d[3],w=d[2]-d[3]; h[y*4]=p+r; h[y*4+1]=p-r; h[y*4+2]=q+w; h[y*4+3]=q-w; }
                             #pragma unroll
-                            for(int x=0;x<4;x++){ const int p=h[x]+h[4+x],q=h[x]-h[4+x],r=h[8+x]+h[12+x],w=h[8+x]-h[12+x]; e+=psi(fabsf((float)(p+r))*0.25f*iq,lq)+psi(fabsf((float)(p-r))*0.25f*iq,lq)+psi(fabsf((float)(q+w))*0.25f*iq,lq)+psi(fabsf((float)(q-w))*0.25f*iq,lq); } }
+                            for(int x=0;x<4;x++){ const int p=h[x]+h[4+x],q=h[x]-h[4+x],r=h[8+x]+h[12+x],w=h[8+x]-h[12+x]; e+=psi(fabsf(fi(p+r))*0.25f*iq,lq)+psi(fabsf(fi(p-r))*0.25f*iq,lq)+psi(fabsf(fi(q+w))*0.25f*iq,lq)+psi(fabsf(fi(q-w))*0.25f*iq,lq); } }
                         atomicAdd(&Q.uc[0],(int)min(e*64.f,1e6f)); SYNC; const float j=Q.uc[0]*(1.f/64)+lq*(R->uv[W<=32][B.ymode][m]+(m==13?2.5f+(alU?3.f:0.f)+(alV?3.f:0.f):m&&m<9?R->angle[m-1][m==B.ymode?B.ang+3:3]:0.f)); if(j<bj){ bj=j; uvm=m; } SYNC; } } 
                 if(uvm!=13) alU=alV=al=0; }
             const int fm=uvm==13&&!al?0:uvm; _Pragma("unroll 1") for(int k=u;k<cs;k+=T2) cp[k]=(short)uvp(fm,k); }
@@ -1136,11 +1159,11 @@ DI void waitSb(const int*p,int v){ int n=0; while(*(const volatile int*)p!=v) if
 extern "C" __global__ void __launch_bounds__(128,5) k_mergs(FP P,const Blk*in,Blk*out,const int*ci,int*co,const u8*mi,u8*mo,const Blk*o0,uint4*mc,u8*mcn,int*dn){
     const bool W=P.wv==-2; /* one pass in coding order: a group per row of superblocks, two behind the row above; each reads what those left and above became */ /* tv 14, 15: the picture in that many areas across and down, each with its own chain; at the seams the pass before counts */ const int QH=W?max(1,(int)P.tv[14]):1,QV=W?max(1,(int)P.tv[15]):1,QW=(P.sbW+QH-1)/QH,QN=(P.sbH+QV-1)/QV,Q0=W?blockIdx.x%QH*QW:0,Q1=min(P.sbW,Q0+QW); for(int sc=Q0;sc<(W?Q1:1);sc++){ const int sb=W?blockIdx.x/QH*P.sbW+sc:blockIdx.x,t=threadIdx.x,T=blockDim.x,BX=sb%P.sbW,BY=sb/P.sbW,SX=BX*8,SYy=BY*8; const int R0=W?BY-BY%QN:0; auto fin=[&](int x,int y)->bool{ return W&&x>=Q0&&x<Q1&&y>=R0&&(y<BY||(y==BY&&x<BX)); }; /* already decided in this launch */ if(W){ if(!t&&BY>R0) waitSb(dn+sb-P.sbW+(BX+1<Q1),P.ph); SYNC; __threadfence(); SYNC; } const bool SM=W&&P.tv[13]>0; /* follow-up: the launch before knew everything inside this area, only changes across a seam are news */ auto cz=[&](int x,int y)->bool{ const int s=y*P.sbW+x; const bool f=fin(x,y); return (ci[s]&&!(SM&&f))||(f&&co[s]); };
     const bool cut=ci&&P.tv[10]>0; /* the pass before stopped early: what it changed here may still matter here */ if(ci&&!(cut&&ci[sb])&&!(BX&&cz(BX-1,BY))&&!(BY&&(cz(BX,BY-1)||(BX&&cz(BX-1,BY-1))||(BX+1<P.sbW&&cz(BX+1,BY-1))))){ if(!t) co[sb]=0; if(t<64&&ci[sb]){ const int x=SX+(t&7),y=SYy+(t>>3); if(x<P.W8&&y<P.H8) out[y*P.W8+x]=in[y*P.W8+x]; } if(W){ __threadfence(); SYNC; if(!t) *(volatile int*)(dn+sb)=P.ph; SYNC; } continue; } // unchanged twice: both maps agree
-    sbq(P,sb); __shared__ PM cu[64],cd[6][64]; __shared__ int cs[64],ct[64]; __shared__ float bits[6][64],ij[64]; __shared__ u32 mu[64],ms[64]; __shared__ u8 org[64],bw[64],tr[64],skp[64],nk[64],ne[64],kt[64],pc[64],ch[64],cc[64],nm[64]; __shared__ __align__(4) short hd[64][64]; __shared__ int fl[4]; int hv=0,mn=0; // under 16 KB, so that four groups fit in a multiprocessor. bits: price of a candidate, then its cost; cs, ct: errors of the candidate being measured; mu, ms: four bits per candidate. cu: motion now; cd: own, then the neighbours'; pc: cells changed in the last round, cc: in any
+    sbq(P,sb); __shared__ PM cu[64],cd[6][64]; __shared__ int cs[64],ct[64]; __shared__ float bits[6][64],ij[64]; __shared__ u32 mu[64],ms[64]; __shared__ u8 org[64],bw[64],tr[64],skp[64],nk[64],ne[64],kt[64],pc[64],ch[64],cc[64],nm[64]; __shared__ int hd[64][32]; __shared__ int fl[4],cl[7]; __shared__ unsigned short ts[384],of[64]; __shared__ u8 gs[64]; /* measuring, packed: cl cells to measure by log2 of the block, ts cell and candidate of each place, gs log2 of its block + 1 */ int hv=0,mn=0; // under 16 KB, so that four groups fit in a multiprocessor. bits: price of a candidate, then its cost; cs, ct: errors of the candidate being measured; mu, ms: four bits per candidate. cu: motion now; cd: own, then the neighbours'; pc: cells changed in the last round, cc: in any
     if(t<64){ const int x=SX+(t&7),y=SYy+(t>>3); org[t]=255; bw[t]=0; tr[t]=0; pc[t]=0; cc[t]=0; ij[t]=0; MR m; m.mv0=m.mv1=mk(0,0); m.ref=REF_INTRA; if(x<P.W8&&y<P.H8){ const int g=y*P.W8+x; const Blk B=in[g],O=o0[g]; if(!ci&&!(P.tv[11]>0)) mcn[g]=0; /* second round: the same blocks, errors found before still hold */ const int n=1<<B.sw,h=1<<B.sh,x0=x&~(n-1),y0=y&~(h-1); org[t]=(u8)((y0&7)*8+(x0&7)); bw[t]=(u8)(B.sw|B.sh<<4); skp[t]=B.skip; if(B.ref!=REF_INTRA&&!B.ymode) m=mrOf(B); const bool ib=O.ref==REF_INTRA; tr[t]=x==x0&&y==y0&&(ib?B.sw==B.sh:!O.ymode); if(tr[t]&&ib) ij[t]=P.cost[B.sw][(y>>B.sw)*(P.WA/8>>B.sw)+(x>>B.sw)]*P.ikb; } cu[t]=pmOf(m); cs[t]=ct[t]=0; }
     if(!t) fl[2]=0; SYNC;
     _Pragma("unroll 1") for(int it=0,im=P.wv==-1&&P.ph>0?P.ph:64;it<im;it++){
-        if(!t){ fl[0]=0; fl[1]=0; fl[3]=0; } SYNC;
+        if(!t){ fl[0]=0; fl[3]=0; } if(t<7) cl[t]=0; SYNC;
         if(t<64){ nk[t]=0; ne[t]=0; nm[t]=0; ch[t]=0; hv=0; if(tr[t]){ const int x=SX+(t&7),y=SYy+(t>>3),n=1<<(bw[t]&15),m=1<<(bw[t]>>4); int k=0; bool mv=!it&&!ci; auto nb=[&](int X,int Y){ if(X<0||Y<0||X>=P.W8||Y>=P.H8) return; MR b; const int s2=(Y>>3)*P.sbW+(X>>3); if(s2==sb){ const int q=(Y&7)*8+(X&7); b=mrOf(cu[q]); mv|=it?pc[q]:cut&&ci[sb]&&mi[Y*P.W8+X]; } else { const bool w=fin(X>>3,Y>>3); const Blk B=(w?out:in)[Y*P.W8+X]; b=mrOf(B); if(B.ymode) b.ref=REF_INTRA; mv|=!it&&ci&&((ci[s2]&&!(SM&&w)&&mi[Y*P.W8+X])||(w&&co[s2]&&mo[Y*P.W8+X])); } if(b.ref!=REF_INTRA) cd[++k][t]=pmOf(b); };
             _Pragma("unroll 1") for(int i=0;i<5;i++) if(i<4||avTR(P,x,y,n)) nb(i==1?x:i==3?x+n-1:i==4?x+n:x-1,i==0?y:i==2?y+m-1:y-1); // left, above, left at the bottom, above at the right, above right
             if(mv&&k){ const Blk O=o0[y*P.W8+x]; cd[0][t]=pmOf(mrOf(O)); kt[t]=(u8)k; { int w=0; u32 mz=0; _Pragma("unroll 1") for(int i=1;i<=k;i++){ const PM b=cd[i][t]; int j=1; while(j<=w&&!samePm(cd[j][t],b)) j++; if(j>w){ w=j; if(i!=j) cd[j][t]=b; } mz+=1u<<(4*j); } k=w; mu[t]=mz; } nk[t]=(u8)k; fl[0]=1; const int xt=(int)P.tv[2]; if(xt&&k<5){ int e=k; auto add=[&](const MR&b){ if(e>=5||b.ref==REF_INTRA) return; const PM p=pmOf(b); _Pragma("unroll 1") for(int i=0;i<=e;i++) if(samePm(p,cd[i][t])) return; cd[++e][t]=p; };
@@ -1155,19 +1178,24 @@ extern "C" __global__ void __launch_bounds__(128,5) k_mergs(FP P,const Blk*in,Bl
             bits[c][q]=s; }
         SYNC;
         if(t<64&&nk[t]){ const int g=(SYy+(t>>3))*P.W8+SX+(t&7),n=ci||it||P.tv[11]>0?min((int)mcn[g],8):0; mn=ci||it||P.tv[11]>0?mcn[g]:0; u32 mz=0; float b0=ij[t]>0?ij[t]:1e30f; int u=0; const int nc=nk[t]+ne[t]; _Pragma("unroll 1") for(int k=0;k<n;k++){ const uint4 e=mc[(size_t)g*8+k]; _Pragma("unroll 1") for(int c=0;c<=nc;c++) if(!(hv>>c&1)&&e.x==cd[c][t].a&&e.y==cd[c][t].b&&bits[c][t]<1e29f){ const float j=moDist(P,(float)(int)e.w,(int)e.z,skp[t])+P.lam*bits[c][t]; hv|=1<<c; b0=fminf(b0,j); bits[c][t]=j; } }
-            _Pragma("unroll 1") for(int c=0;c<=nk[t]+ne[t];c++) if(bits[c][t]<1e29f&&!(hv>>c&1)){ if(P.lam*bits[c][t]>=b0) bits[c][t]=1e30f; /* cannot win any more */ else mz|=(u32)c<<(4*u++); } nm[t]=(u8)u; ms[t]=mz; if(u){ atomicMax(&fl[1],u); if(!skp[t]) atomicOr(&fl[3],64|((1<<(bw[t]&15))-1)|((1<<(bw[t]>>4))-1)<<3); } }
-        SYNC; const int MX=fl[1],LV=fl[3]; SYNC;
-        const float iq=0.25f/P.qac,lq=P.lam/(P.qac*P.qac); _Pragma("unroll 1") for(int z=0;z<MX;z++){ // the candidates not seen before, one after the other
-            if(t<64){ const int o=org[t]; if(o==255) _Pragma("unroll 4") for(int i=0;i<32;i++) ((int*)hd[t])[i]=0; /* beyond the edge of the picture */ else if(z<nm[o]){ const MR b=mrOf(cd[ms[o]>>(4*z)&15][o]); const int X=(SX+(t&7))*8,Y=(SYy+(t>>3))*8,k0=b.ref==1; u32 pa[16],sa[16]; cellSrc(P,X,Y,sa); cellRef(P,k0,k0?b.mv1:b.mv0,X,Y,pa); if(b.ref==REF_BI){ u32 pb[16]; cellRef(P,1,b.mv1,X,Y,pb); avg8(pa,pb); } atomicAdd(&cs[o],sseCell(sa,pa)); if(!skp[o]) hadCell(sa,pa,hd[t]); } }
-            SYNC;
-            _Pragma("unroll 1") for(int l=0;l<6;l++) if(LV>>l&1){ /* no block that large: nothing to join */ const int d=l<3?1<<l:8<<(l-3); // join pairs of cells: across, then down
-                _Pragma("unroll 1") for(int k=t;k<128;k+=T){ const int m=k>>2,q=((m&~(d-1))<<1)|(m&(d-1)),o=org[q]; if(o==255||z>=nm[o]||skp[o]) continue; if(l<3?l>=(bw[q]&15):l-3>=(bw[q]>>4)) continue; int*A=(int*)hd[q]+(k&3)*8,*B=(int*)hd[q|d]+(k&3)*8;
-                    _Pragma("unroll 4") for(int f=0;f<8;f++){ const int a=A[f],b=B[f],a0=(short)a,a1=a>>16,b0=(short)b,b1=b>>16; auto sc=[](int s){ return max(-32767,min(32767,(s*181+128)>>8)); }; A[f]=(sc(a0+b0)&0xffff)|sc(a1+b1)<<16; B[f]=(sc(a0-b0)&0xffff)|sc(a1-b1)<<16; } }
-                SYNC; }
-            if(LV) for(int k=t;k<128;k+=T){ const int q=k&63,o=org[q]; if(o==255||z>=nm[o]||skp[o]) continue; const short*v=hd[q]+(k>>6)*32; float j=0; _Pragma("unroll 4") for(int i=0;i<32;i++) j+=psi(fabsf((float)v[i])*iq,lq); atomicAdd(&ct[o],(int)(j*P.qac*P.qac+.5f)); }
-            SYNC; if(t<64&&z<nm[t]){ const int c=ms[t]>>(4*z)&15,g=(SYy+(t>>3))*P.W8+SX+(t&7); mc[(size_t)g*8+(mn<8?mn:1+(mn-8)%7)]=make_uint4(cd[c][t].a,cd[c][t].b,(u32)cs[t],(u32)ct[t]); if(++mn>=15) mn-=7; /* the first is the block's own motion and stays */ bits[c][t]=moDist(P,(float)ct[t],cs[t],skp[t])+P.lam*bits[c][t]; cs[t]=ct[t]=0; }
+            _Pragma("unroll 1") for(int c=0;c<=nk[t]+ne[t];c++) if(bits[c][t]<1e29f&&!(hv>>c&1)){ if(P.lam*bits[c][t]>=b0) bits[c][t]=1e30f; /* cannot win any more */ else mz|=(u32)c<<(4*u++); } nm[t]=(u8)(u|mn<<4); ms[t]=mz; if(u){ const int g=(bw[t]&15)+(bw[t]>>4); of[t]=(unsigned short)atomicAdd(&cl[g],u<<g); if(!skp[t]) fl[3]=1; } }
+        SYNC; const int LV=fl[3]; int tot=0; _Pragma("unroll 1") for(int i=0;i<7;i++) tot+=cl[i]; for(int i=t;i<tot;i+=T) ts[i]=0xffff; SYNC;
+        if(tot&&t<64){ const int o=org[t],u=o==255?0:nm[o]&15; if(u){ const int w=bw[o]&15,g=w+(bw[o]>>4); int p=of[o]+((t-o)&7)+((t>>3)-(o>>3)<<w); _Pragma("unroll 1") for(int i=6;i>g;i--) p+=cl[i]; _Pragma("unroll 1") for(int z=0;z<u;z++) ts[p+(z<<g)]=(unsigned short)(t|z<<6); } } // large blocks first: every block then starts at a multiple of its size
+        SYNC; const float iq=0.25f/P.qac,lq=P.lam/(P.qac*P.qac); _Pragma("unroll 1") for(int z0=0;z0<tot;z0+=64){ // the candidates not seen before, 64 cells at a time
+            { int g=6,e=cl[6]; const int p=z0+t; if(t<64&&p<tot) while(p>=e) e+=cl[--g]; if(t<64){ if(p>=tot) gs[t]=0; else { const int v=ts[p]; if(v==0xffff){ gs[t]=(u8)(g+1); _Pragma("unroll 4") for(int i=0;i<32;i++) hd[t][i]=0; } /* beyond the edge of the picture */ else { const int q=v&63,o=org[q]; const MR b=mrOf(cd[ms[o]>>(4*(v>>6))&15][o]); gs[t]=skp[o]?0:(u8)(g+1); const int X=(SX+(q&7))*8,Y=(SYy+(q>>3))*8,k0=b.ref==1; u32 pa[16],sa[16]; cellSrc(P,X,Y,sa); cellRef(P,k0,k0?b.mv1:b.mv0,X,Y,pa); if(b.ref==REF_BI){ u32 pb[16]; cellRef(P,1,b.mv1,X,Y,pb); avg8(pa,pb); } atomicAdd(&cs[t&~((1<<g)-1)],sseCell(sa,pa)); if(!skp[o]) hadCell2(sa,pa,hd[t]); } } } }
+            SYNC; int gm=0; { int g=6,e=cl[6]; while(z0>=e) e+=cl[--g]; gm=g; } // the largest block of these 64
+            if(LV){ const int m=(t>>3&15)*4,ga=gs[m],gb=gs[m+2]; float j[4]={0,0,0,0}; int ok=0; _Pragma("unroll 1") for(int i=0;i<4;i++) if(gs[m+i]&&ts[z0+m+i]!=0xffff) ok|=1<<i; // four neighbouring cells at once: up to two levels of joining are plain additions, their scale (sqrt(2) a level) follows in the score
+                const float fa=iq*(ga==2?.70710678f:ga==3?.5f:1.f),fb=iq*(gb==2?.70710678f:gb==3?.5f:1.f); if(ga|gb|gs[m+1]|gs[m+3]) _Pragma("unroll 1") for(int f=t&7;f<32;f+=8){ int a=hd[m][f],b=hd[m+1][f],c=hd[m+2][f],d=hd[m+3][f]; if(ga>=2){ const int x=a; a=x+b; b=x-b; } if(gb>=2){ const int x=c; c=x+d; d=x-d; } if(ga>2){ int x=a; a=x+c; c=x-c; x=b; b=x+d; d=x-d; }
+                    if(ga>3){ hd[m][f]=a; hd[m+1][f]=b; hd[m+2][f]=c; hd[m+3][f]=d; } else { auto sc=[&](int v,float w){ const int l=(short)v; return psi(fabsf(fi(l))*w,lq)+psi(fabsf(fi((v-l)>>16))*w,lq); }; if(ok&1) j[0]+=sc(a,fa); if(ok&2) j[1]+=sc(b,fa); if(ok&4) j[2]+=sc(c,fb); if(ok&8) j[3]+=sc(d,fb); } }
+                if(ga<=3&&ok){ if(ga>=2){ j[0]+=j[1]; ok&=~2; } if(gb>=2){ j[2]+=j[3]; ok=ok&8?(ok|4)&~8:ok; } if(ga==3){ j[0]+=j[2]; ok&=~4; } const float w=P.qac*P.qac; _Pragma("unroll 1") for(int i=0;i<4;i++) if(ok>>i&1) atomicAdd(&ct[m+i],(int)(j[i]*w+.5f)); }
+                if(gm>2){ SYNC; _Pragma("unroll 1") for(int l=2;l<gm;l++){ const int d=1<<l; // larger blocks: the rest of the levels, one by one
+                    _Pragma("unroll 1") for(int k=t;k<128;k+=T){ const int m=k>>2,q=((m&~(d-1))<<1)|(m&(d-1)); if(gs[q]<l+2) continue; int*A=hd[q]+(k&3)*8,*B=hd[q|d]+(k&3)*8; const int rn=l==2?256:128,sh=l==2?9:8;
+                        _Pragma("unroll 4") for(int f=0;f<8;f++){ const int a=A[f],b=B[f],a0=(short)a,a1=(a-a0)>>16,b0=(short)b,b1=(b-b0)>>16; auto sc=[&](int s){ return max(-32767,min(32767,(s*181+rn)>>sh)); }; A[f]=sc(a0+b0)+(sc(a1+b1)<<16); B[f]=sc(a0-b0)+(sc(a1-b1)<<16); } }
+                    SYNC; }
+                    for(int k=t;k<128;k+=T){ const int q=k&63,g=gs[q]; if(g<4||ts[z0+q]==0xffff) continue; const int*v=hd[q]+(k>>6)*16; float j=0; _Pragma("unroll 4") for(int i=0;i<16;i++){ const int l=(short)v[i]; j+=psi(fabsf(fi(l))*iq,lq)+psi(fabsf(fi((v[i]-l)>>16))*iq,lq); } atomicAdd(&ct[q&~((1<<(g-1))-1)],(int)(j*P.qac*P.qac+.5f)); } } }
+            SYNC; if(t<64&&z0+t<tot){ const int v=ts[z0+t],o=v&63,z=v>>6; if(v!=0xffff&&org[o]==o){ const int c=ms[o]>>(4*z)&15,g=(SYy+(o>>3))*P.W8+SX+(o&7); int m=(nm[o]>>4)+z; if(m>=15) m-=7; /* the first is the block's own motion and stays */ mc[(size_t)g*8+(m<8?m:1+(m-8)%7)]=make_uint4(cd[c][o].a,cd[c][o].b,(u32)cs[t],(u32)ct[t]); bits[c][o]=moDist(P,(float)ct[t],cs[t],skp[o])+P.lam*bits[c][o]; cs[t]=ct[t]=0; } }
             SYNC; }
-        if(t<64&&nk[t]){ mcn[(SYy+(t>>3))*P.W8+SX+(t&7)]=(u8)mn; float bj=ij[t]>0?ij[t]:bits[0][t]; int b=0; _Pragma("unroll 1") for(int c=1;c<=nk[t]+ne[t];c++) if(bits[c][t]<bj){ bj=bits[c][t]; b=c; }
+        if(t<64&&nk[t]){ mn+=nm[t]&15; if(mn>=15) mn-=7; mcn[(SYy+(t>>3))*P.W8+SX+(t&7)]=(u8)mn; float bj=ij[t]>0?ij[t]:bits[0][t]; int b=0; _Pragma("unroll 1") for(int c=1;c<=nk[t]+ne[t];c++) if(bits[c][t]<bj){ bj=bits[c][t]; b=c; }
             if(b) cd[0][t]=cd[b][t]; if(!samePm(cd[0][t],cu[t])){ ch[t]=1; fl[2]=1; } }
         SYNC; if(t<64){ const int o=org[t]; const bool c=o!=255&&ch[o]; pc[t]=c; if(c){ cc[t]=1; cu[t]=cd[0][o]; } } SYNC; }
     SYNC; if(!t) co[sb]=fl[2];
@@ -1457,7 +1485,7 @@ DI void cdefTap(const PX*row,int x0,int W,int*w){ const int n=4/(int)sizeof(PX),
 }
 extern "C" __global__ void k_cdef(FP P){ // four 8x8 cells, 16 threads each; a thread filters four pixels at a time
     if(P.pick){ P.cdefY=P.flt->cy; P.cdefUV=P.flt->cu; }
-    const int ci=threadIdx.x>>4,g=blockIdx.x*4+ci,t=threadIdx.x&15,WA=P.WA; if(g>=P.W8*P.H8) return; const int x8=g%P.W8,y8=g/P.W8; const bool on=!P.blk[g].skip&&(P.cdefY|P.cdefUV);
+    const int ci=threadIdx.x>>4,g=blockIdx.x*4+ci,t=threadIdx.x&15,WA=P.WA; if(g>=P.W8*P.H8) return; const int x8=g%P.W8,y8=g/P.W8; if(P.cdSb){ const int i=((const u8*)P.flt)[192+(y8>>3)*P.sbW+(x8>>3)]; P.cdefY=P.flt->sy[i]; P.cdefUV=P.flt->su[i]; } const bool on=!P.blk[g].skip&&(P.cdefY|P.cdefUV);
     __shared__ int cost[4][8]; __shared__ int dv[4][2];
     if(!on){ int pl=t<8?0:t<12?1:2,l=pl?t&3:t,k=pl?4:8,st=pl?WA/2:WA; size_t o=(size_t)(y8*k+l)*st+x8*k; const u32*a=(const u32*)(P.rec[pl]+o); u32*d=(u32*)(P.out[pl]+o); // not filtered: copy rows
         #pragma unroll
@@ -1520,6 +1548,32 @@ extern "C" __global__ void k_cdpick(FP P,u64*tab){ // 64 threads per 8x8; every 
         if(t<NCP*NCS){ int ss=0,sd=0,s2=0,d2=0,e=0; _Pragma("unroll 1") for(int i=0;i<(ph?32:64);i++){ const int s=org[i],v=val[t][i]; ss+=s; sd+=v; s2+=s*s; d2+=v*v; e+=(s-v)*(s-v); } atomicAdd(tab+(NLF*3)+ph*NCP*NCS+t,(u64)(ph?e:(int)structErr(64,ss,sd,s2,d2,e))); }
         SYNC; }
 }
+extern "C" __global__ void k_cdsb(FP P,u32*tab,int sub){ // k_cdpick for every superblock on its own: errors of all strengths; sub: every second 8x8 only
+    const int sb=blockIdx.x>>6,t=threadIdx.x; if(sub&&((blockIdx.x+(blockIdx.x>>3)*(sub>1?2:1))&(sub>1?3:1))) return; const int x8=(sb%P.sbW)*8+(blockIdx.x&7),y8=(sb/P.sbW)*8+(blockIdx.x>>3&7); if((x8+1)*8>P.W||(y8+1)*8>P.H) return; const int g=y8*P.W8+x8,WA=P.WA; if(P.blk[g].skip) return;
+    __shared__ int dv[2],cost[8]; __shared__ PX val[NCP*NCS][64]; __shared__ PX org[64]; __shared__ PX nb[144]; /* the cell and two pixels around it: every offset stays inside */ const int x=t&7,y=t>>3; const PX*I=P.rec[0]+(size_t)y8*8*WA+x8*8;
+    { __shared__ int pa[8][16]; pa[t>>3][(t&7)*2]=0; pa[t>>3][(t&7)*2+1]=0; SYNC; cdefSums(pa,(I[y*WA+x]>>HS)-128,x,y); SYNC; if(t<8) cost[t]=cdefCost(pa[t],t); }
+    SYNC; if(!t){ int b=0,bd=0; for(int i=0;i<8;i++) if(cost[i]>b){ b=cost[i]; bd=i; } dv[0]=bd; dv[1]=(b-cost[(bd+4)&7])>>10; } SYNC;
+    _Pragma("unroll 1") for(int ph=0;ph<2;ph++){ const int k=ph?4:8,st=ph?WA/2:WA; const bool on=!ph||t<32; const int pl=ph?1+(t>>4):0,lx=ph?t&3:x,ly=ph?t>>2&3:y,X=x8*k+lx,Y=y8*k+ly,W=P.W8*k,H=P.H8*k; const int nw=k+4; for(int i=t;i<(ph?128:144);i+=blockDim.x){ const int c=ph?i&63:i,a=iclamp(x8*k+c%nw-2,0,W-1),b=iclamp(y8*k+c/nw-2,0,H-1); nb[i]=P.rec[ph?1+(i>>6):0][(size_t)b*st+a]; } SYNC;
+        if(on){ const PX*cp=nb+(ph?(pl-1)*64:0)+(ly+2)*nw+lx+2; const int v=*cp,dm=P.cdefDamp+HS-ph; org[t]=P.src[pl][(size_t)Y*st+X]; int mx=v,mn=v,mx0=v,mn0=v,ps[NCP],sc[NCS],s0[NCS],pa_[NCP],ph_[NCP]; const int vr=dv[1],vi=(vr>>6)?min(31-__clz(vr>>6),12):0;
+            _Pragma("unroll 1") for(int a=0;a<NCP;a++){ int s=CPV[a]<<HS; if(!ph) s=vr?(s*(4+vi)+8)>>4:0; ps[a]=0; pa_[a]=s; ph_[a]=shOf(s,dm); } for(int a=0;a<NCS;a++) sc[a]=s0[a]=0;
+            _Pragma("unroll 1") for(int q=0;q<2;q++) _Pragma("unroll 1") for(int h=0;h<6;h++) _Pragma("unroll 1") for(int z=0;z<2;z++){ const int dir=z?0:dv[0],dd=h<2?dir:h<4?(dir+2)&7:(dir+6)&7,sg=(h&1)?-1:1,oy=sg*CD[dd][q][0],ox=sg*CD[dd][q][1]; if((unsigned)(Y+oy)>=(unsigned)H||(unsigned)(X+ox)>=(unsigned)W) continue; const int w=cp[oy*nw+ox]; if(z){ mx0=max(mx0,w); mn0=min(mn0,w); } else { mx=max(mx,w); mn=min(mn,w); }
+                if(h<2){ if(!z) _Pragma("unroll 1") for(int a=1;a<NCP;a++) ps[a]+=(((pa_[a]>>HS)&1)?3:(q?2:4))*cons(w-v,pa_[a],ph_[a]); } else _Pragma("unroll 1") for(int a=1;a<NCS;a++){ const int s=(a+(a==3))<<HS,e=(q?1:2)*cons(w-v,s,shOf(s,dm)); if(z) s0[a]+=e; else sc[a]+=e; } }
+            _Pragma("unroll 1") for(int a=0;a<NCP;a++) _Pragma("unroll 1") for(int b=0;b<NCS;b++){ const bool z=!pa_[a]; const int sum=z?s0[b]:ps[a]+sc[b]; val[a*NCS+b][t]=iclamp(v+((8+sum-(sum<0))>>4),z?mn0:mn,z?mx0:mx); } }
+        SYNC;
+        if(t<NCP*NCS){ int ss=0,sd=0,s2=0,d2=0,e=0; _Pragma("unroll 1") for(int i=0;i<(ph?32:64);i++){ const int s=org[i],v=val[t][i]; ss+=s; sd+=v; s2+=s*s; d2+=v*v; e+=(s-v)*(s-v); } atomicAdd(tab+(sb*2+ph)*NCP*NCS+t,(u32)(ph?e>>(2*HS):(int)structErr(64,ss,sd,s2,d2,e))); }
+        SYNC; }
+}
+#define NCD (NCP*NCS)
+DI u32 cdErr(const FP&P,const u32*tab,int sb,int y,int u){ const u32 a=tab[sb*2*NCD+y]; return a+(u32)(a*P.pkb*(CPV[y/NCS]+3*(y%NCS)))+tab[(sb*2+1)*NCD+u]; }
+// The next strength pair (luma, colour) for the set: the one that lowers the sum over the superblocks most when each takes its best. best[k]: sum and pair
+extern "C" __global__ void k_cdsel(FP P,const u32*tab,u64*best,int k){ // a group per luma strength, four threads per colour strength
+    const int y=blockIdx.x,u=threadIdx.x>>2,n=P.sbW*P.sbH; if(u>=NCD) return; __shared__ u64 a[NCD]; if(!(threadIdx.x&3)) a[u]=0; SYNC; int c[8]; for(int i=0;i<k;i++) c[i]=(int)(best[i]&1023); u64 z=0;
+    _Pragma("unroll 1") for(int sb=threadIdx.x&3;sb<n;sb+=4){ u32 e=cdErr(P,tab,sb,y,u); _Pragma("unroll 1") for(int i=0;i<k;i++) e=min(e,cdErr(P,tab,sb,c[i]/NCD,c[i]%NCD)); z+=e; }
+    atomicAdd(&a[u],z); SYNC; if(!(threadIdx.x&3)) atomicMin(best+k,a[u]<<10|(u64)(y*NCD+u)); }
+// How many pairs pay for their bits, and which one each superblock takes
+extern "C" __global__ void k_cdfin(FP P,const u32*tab,const u64*best,int nb,int sub){ const int t=threadIdx.x,n=P.sbW*P.sbH; __shared__ int act[1],b_[1]; if(!t) act[0]=0; SYNC; int m=0; for(int sb=t;sb<n;sb+=blockDim.x){ u32 z=0; for(int c=0;c<NCD;c++) z|=tab[sb*2*NCD+c]|tab[(sb*2+1)*NCD+c]; m+=z!=0; } atomicAdd(act,m); SYNC;
+    if(!t){ float bj=1e30f; int b=0; for(int i=0;i<=nb;i++){ const float j=(float)(best[(1<<i)-1]>>10)*(float)(1<<sub)+P.lam*(act[0]*i+12*(1<<i)); if(j<bj){ bj=j; b=i; } } b_[0]=b; P.flt->nb=b; for(int i=0;i<8;i++){ const int c=(int)(best[i<(1<<b)?i:0]&1023),y=c/NCD,u=c%NCD; P.flt->sy[i]=CPV[y/NCS]*4+y%NCS; P.flt->su[i]=CPV[u/NCS]*4+u%NCS; } P.flt->cy=P.flt->sy[0]; P.flt->cu=P.flt->su[0]; }
+    SYNC; for(int sb=t;sb<n;sb+=blockDim.x){ u32 e=~0u; int k=0; for(int i=0;i<1<<b_[0];i++){ const int c=(int)(best[i]&1023); const u32 v=cdErr(P,tab,sb,c/NCD,c%NCD); if(v<e){ e=v; k=i; } } ((u8*)P.flt)[192+sb]=(u8)k; } }
 // Turns the sums into this frame's strengths. mode 0: deblocking, 1: CDEF, 2: a frame nobody measures takes them over from its reference, 3: formula only
 extern "C" __global__ void k_fltset(FP P,int mode,int lfl,u64*tab,const Flt*ref){
     if(threadIdx.x) return; Flt F=*P.flt;

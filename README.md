@@ -4,7 +4,7 @@
 
 The graphics card does the motion search, block decisions, transforms, reconstruction and filters. The processor writes the final bitstream.
 
-**State: experimental.** It is developed and tested on one card, a GTX 1650 laptop GPU, on Windows 11. One user has reported it working on a GTX 1080 Ti under Linux with small changes. The code compiles for GTX 900 to RTX 50 cards; reports from other cards are very welcome. Most of the code was written with an AI assistant (Claude) and checked by measurement: every stream in the test suite is decoded with dav1d and must match the encoder's own picture bit for bit.
+**State: experimental.** It is developed and tested on one card, a GTX 1650 laptop GPU, on Windows 11. One user runs it on a GTX 1080 Ti under Linux. The code compiles for GTX 900 to RTX 50 cards; reports from other cards are very welcome. Most of the code was written with an AI assistant (Claude) and checked by measurement: every stream in the test suite is decoded with dav1d and must match the encoder's own picture bit for bit.
 
 ## Use
 
@@ -27,21 +27,21 @@ The graphics card does the motion search, block decisions, transforms, reconstru
 
 ## What the presets do differently
 
-All four search motion with two reference frames in groups of 16 frames, use blocks from 8x8 to 64x64, filter noise out of the frames that others build on, and apply deblocking and CDEF. They differ in how much they try. In a group of 16, 8 frames are never used as a reference; mistakes there cost least, so most savings are made there.
+All four search motion with two reference frames in groups of 16 frames, use blocks from 8x8 to 64x64, filter noise out of the frames that others build on, predict with the sharp filter of the format, and apply deblocking and CDEF. They differ in how much they try. In a group of 16, 8 frames are never used as a reference; mistakes there cost least, so most savings are made there.
 
 | | fast | medium | best | slow |
 |---|---|---|---|---|
 | Precision for 8-bit video | 8 bits | 8 bits | 10 bits | 10 bits |
-| Noise filter: neighbour frames used | 3 on each side | 5 on each side | 7 on each side, and 1 for the middle frame of a group | as best |
+| Noise filter: neighbour frames used | 3 on each side | 5 on each side | 5 on each side, and 1 for the middle frame of a group | as best |
 | Motion search of the noise filter | CUDA | CUDA | the card's video chip, or CUDA if it has none | as best |
 | Second motion refinement pass | in 4 of 16 frames | in 4 of 16 frames | in 4 of 16 frames | in 4 of 16 frames |
-| Refining both motion vectors of a block together | 1 pass | 2 passes | 1 pass | 2 passes |
+| Refining both motion vectors of a block together | 1 pass | 1 pass | 1 pass | 2 passes |
 | Joining neighbouring blocks: passes over all blocks at once, before a last one in order | 2 | 2 | 2 | 3 |
 | Block choice in unreferenced frames | quick estimate, no 8x8 blocks | full | full | full |
-| Rectangular blocks | no | no | key frames and the 2 most important frames of a group | all frames |
+| Rectangular blocks | no | no | all frames | all frames |
 | Predicting blocks from their own frame, outside key frames | in 2 of 16 frames | in 4 of 16 frames | in 8 of 16 frames | in 8 of 16 frames, also 64x64 blocks |
 | Coding variants priced exactly, per block | 1 or 2, key frames 3 | 1 or 2, key frames 3 | 4 in key frames and the 4 most important of a group, 1 in the others, after ranking by estimated cost | as best, with more transform types |
-| Global motion (camera pans and zooms) | no | no | from about 720p up | from about 720p up |
+| CDEF strength | one per frame | one per frame | one per 64x64 block in key frames and the most important frame of a group | as best |
 | Loop restoration filter | no | no | in the 4 most important frames of a group, and key frames | as best |
 
 `cuav1enc` uses `best` unless told otherwise.
@@ -54,16 +54,16 @@ GTX 1650 laptop GPU at stock clocks, Core i7-10870H, SVT-AV1 4.3.0. Bitrate need
 
 | Preset | 1080p speed, two clips | against SVT preset 8 | against SVT preset 6 |
 |---|---|---|---|
-| fast | 109 / 131 fps | -11.9 / -10.2 % | +8.4 / +12.0 % |
-| medium | 86 / 106 fps | -15.7 / -13.4 % | +3.7 / +8.1 % |
-| best | 70 / 88 fps | -26.2 / -25.7 % | -11.5 / -10.5 % |
-| slow | 58 / 71 fps | -28.3 / -27.4 % | -14.2 / -12.8 % |
+| fast | 121 / 133 fps | -12.2 / -11.6 % | +7.5 / +9.5 % |
+| medium | 99 / 121 fps | -17.0 / -15.6 % | +1.5 / +4.4 % |
+| best | 72 / 93 fps | -28.7 / -29.9 % | -15.2 / -15.7 % |
+| slow | 64 / 79 fps | -29.5 / -30.5 % | -16.1 / -16.4 % |
 
 `best` and `slow` code 8-bit video with 10 bits. The SVT-AV1 runs were 8-bit and would gain from 10 bits too, so those rows flatter this encoder. 
 
-SVT-AV1's slower presets still do better. With 10 bits on both sides, five 1080p clips, luma PSNR / SSIM / VMAF: `slow` files are 0.6 / 9.5 / 18 % larger than those of preset 4 and 19 / 17 / 38 % larger than those of preset 2. On this processor, preset 4 runs at about 11 to 17 fps and preset 2 at about 3 to 4.
+SVT-AV1's slower presets still do better. With 10 bits on both sides, five 1080p clips, luma PSNR / SSIM / VMAF: `slow` files are 0.9 / 9.7 / 0 % larger than those of preset 4 and 19 / 17 / 13 % larger than those of preset 2. For `best` it is 1.8 / 10.9 / 0.8 % and 20 / 19 / 15 %. VMAF rewards the sharp prediction filter, so its figures flatter this encoder. On this processor, preset 4 runs at about 11 to 17 fps and preset 2 at about 3 to 4.
 
-4096x2160, 8-bit, one clip: fast 31, medium 27, best 20, slow 17 fps. That is about the 1080p speed per pixel; the graphics card is busy all the time. Video memory: 0.6 GB at 1080p (`best` and `slow` 0.9 GB); about 2 GB in 4K, `best` and `slow` 3.4 GB. A 2 GB card is too small for 4K.
+4096x2160, 8-bit, one clip: fast 33, medium 29, best 21, slow 19 fps. That is about the 1080p speed per pixel; the graphics card is busy all the time. Video memory: 0.6 GB at 1080p (`best` and `slow` 0.9 GB); about 2 GB in 4K, `best` and `slow` 3.4 GB. A 2 GB card is too small for 4K.
 
 ## Limits
 
