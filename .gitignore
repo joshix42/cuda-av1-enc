@@ -8,3 +8,4 @@ obj/
 *.mp4
 __pycache__/
 /cuav1enc
+/ffargs

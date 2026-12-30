@@ -11,7 +11,7 @@ The graphics card does the motion search, block decisions, transforms, reconstru
     cuav1enc -i in.y4m -o out.ivf --preset medium -q 130
     ffcuav1 in.mp4 out.mkv --preset medium -q 130
 
-`ffcuav1.cmd` takes any video FFmpeg can read, copies sound and subtitles, and takes over 10-bit video, colour tags and HDR10 data. It needs `ffmpeg` and `ffprobe` on the PATH, or `FFMPEG` set to the full path of `ffmpeg.exe`.
+`ffcuav1.cmd` (on Linux `./ffcuav1.sh`) takes any video FFmpeg can read, copies sound and subtitles, and takes over 10-bit video, colour tags and HDR10 data. It needs `ffmpeg` and `ffprobe` on the PATH, or `FFMPEG` set to the full path of `ffmpeg`.
 
 | Option | Meaning |
 |---|---|
@@ -95,13 +95,17 @@ The script looks for NVRTC in `CUDA_PATH`, `/usr/local/cuda` and the system fold
 
     NVRTC_DIR=/path/to/cuda_nvrtc ./build.sh
 
-This makes `cuav1enc`, which needs the `src` folder next to it. `ffcuav1.cmd` and `verify` are for Windows only; on Linux, FFmpeg can be connected directly:
+This makes `cuav1enc`, which needs the `src` folder next to it, and `ffargs`, which `ffcuav1.sh` uses:
+
+    ./ffcuav1.sh in.mkv out.mkv --preset best -q 120
+
+It does the same as `ffcuav1.cmd`: 10-bit video, colour tags, HDR10 data, sound and subtitles are taken over from the input. `verify` is for Windows only. FFmpeg can also be connected by hand:
 
     ffmpeg -v error -i in.mkv -map 0:v:0 -pix_fmt yuv420p10le -strict -1 -f yuv4mpegpipe - \
       | ./cuav1enc -i - -o - --color 1:1:1 --preset best -q 120 \
       | ffmpeg -v error -f ivf -i - -i in.mkv -map 0:v -map 1:a? -map 1:s? -c copy out.mkv
 
-`--color 1:1:1` marks the video as BT.709, which is right for most HD video. Unlike `ffcuav1.cmd`, this does not take over colour tags or HDR10 data from the input.
+`--color 1:1:1` marks the video as BT.709, which is right for most HD video but wrong for HDR. Nothing is taken over from the input here: HDR10 needs `--color 9:16:9`, and `--mastering` and `--cll` with the values of the input.
 
 Tested on Ubuntu with g++ 15.2, NVRTC 12.8, driver 580 and a GTX 1080 Ti. With this driver the video chip search is not available (it offers NVENC API 13.0, the encoder asks for 13.1), and `best` uses CUDA for it instead. `--stats` does not record the state of the machine on Linux.
 
